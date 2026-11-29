@@ -192,7 +192,6 @@ def _kda_recoverssm_verify_kernel(
         + offs_v[:, None] * stride_state_v
         + offs_k[None, :] * stride_state_k
     )
-    state = tl.load(state_ptrs, mask=mask_state, other=0.0 if mask_state is not None else None).to(tl.float32)
     a_log = tl.load(A_log_ptr + pid_h).to(tl.float32)
     tl.static_assert(a_log.dtype == tl.float32)
     A = tl.exp(a_log)
@@ -206,9 +205,11 @@ def _kda_recoverssm_verify_kernel(
     ).to(tl.float32)
 
     # Deferred RecoverSSM, fused path: fold the previous step's accepted
-    # tokens into the checkpoint before this verify advances it.  The state is
-    # already in registers, so the replay reuses this load instead of a
-    # separate commit kernel's load + launch.
+    # tokens into the checkpoint before this verify advances it.  The fold
+    # never reads the checkpoint, so its load is deferred until after the fold
+    # finishes to keep the checkpoint matrix out of the fold's UB working set;
+    # the token loop below then starts from the folded (or unchanged)
+    # checkpoint in registers.
     if HAS_REPLAY:
         commit_len = tl.load(replay_commit_lens_ptr + pid_b)
         if commit_len > 0:
@@ -216,7 +217,6 @@ def _kda_recoverssm_verify_kernel(
             boundary_state_idx = tl.load(replay_boundary_state_indices_ptr + pid_b).to(tl.int64)
             boundary_recovery_len = tl.load(replay_boundary_recovery_lens_ptr + pid_b)
             if final_state_idx > null_block_id:
-                initial_state = state
                 replay_correction_ptr = (
                     correction_cache_ptr
                     + record_row * stride_correction_block
@@ -242,12 +242,18 @@ def _kda_recoverssm_verify_kernel(
                     )
                 final_decay = tl.full([BK], 1.0, tl.float32)
                 final_correction = tl.zeros([BV, BK], tl.float32)
-                boundary_decay = tl.full([BK], 1.0, tl.float32)
-                boundary_correction = tl.zeros([BV, BK], tl.float32)
-                # A5 unrolls the replay so the per-token dependency chain and
-                # the dynamic loop bound drop out, matching the commit
-                # kernel's static expansion; A3 keeps the runtime bound to
-                # bound UB use.
+                if ALIGN_MODE:
+                    boundary_decay = tl.full([BK], 1.0, tl.float32)
+                    boundary_correction = tl.zeros([BV, BK], tl.float32)
+                else:
+                    # The non-aligned replay writes no boundary snapshot, so a
+                    # full BV x BK placeholder would hold a whole UB matrix for
+                    # a value that is only passed through.
+                    boundary_decay = tl.full([1], 1.0, tl.float32)
+                    boundary_correction = tl.zeros([1, 1], tl.float32)
+                # The replay keeps a runtime bound to bound UB use and kernel
+                # code size; the unrolled form is a trade of code footprint and
+                # compile-time resource for a dropped dynamic loop bound.
                 if UNROLL_REPLAY:
                     for reverse_offset in tl.static_range(SPEC_QUERY_LEN):
                         if reverse_offset < commit_len:
@@ -305,6 +311,9 @@ def _kda_recoverssm_verify_kernel(
                             replay_decay_ptr,
                             replay_normalized_key_ptr,
                         )
+                initial_state = tl.load(
+                    state_ptrs, mask=mask_state, other=0.0 if mask_state is not None else None
+                ).to(tl.float32)
                 state = initial_state * final_decay[None, :] + final_correction
                 final_ptrs = (
                     state_ptr
@@ -327,6 +336,22 @@ def _kda_recoverssm_verify_kernel(
                         )
                         boundary_state = initial_state * boundary_decay[None, :] + boundary_correction
                         tl.store(boundary_ptrs, boundary_state, mask=mask_state)
+            else:
+                # Empty replay target: the token loop starts from the stored
+                # checkpoint.
+                state = tl.load(
+                    state_ptrs, mask=mask_state, other=0.0 if mask_state is not None else None
+                ).to(tl.float32)
+        else:
+            # Nothing accepted on the previous step: no fold, start from the
+            # stored checkpoint.
+            state = tl.load(
+                state_ptrs, mask=mask_state, other=0.0 if mask_state is not None else None
+            ).to(tl.float32)
+    else:
+        state = tl.load(
+            state_ptrs, mask=mask_state, other=0.0 if mask_state is not None else None
+        ).to(tl.float32)
 
     for token_offset in range(tl.maximum(query_len - 1, 0)):
         token = bos + token_offset
@@ -1174,14 +1199,16 @@ def kda_recoverssm_verify(
     # Grid specialization: large tiles halve redundant K-side loads and win once
     # enough programs keep the NPU busy; below that, smaller tiles keep more
     # programs in flight. Measured crossover: 96 programs (batch*heads*V tiles).
-    # An aligned fused replay keeps the boundary-correction accumulator live
-    # beside the checkpoint and the final accumulator, so it caps the value tile
-    # instead of taking the large one; the plain and non-aligned fused paths stay
-    # at the stock verify's matrix count and keep the large-tile upgrade.
+    # Every fused-replay path keeps the fold's accumulators live beside the
+    # token working set, so it caps the value tile instead of taking the large
+    # one: smaller tiles halve the per-program matrix residency and double the
+    # program count, which is what keeps a fat verify with an embedded fold
+    # parallel. The plain verify and the deferred paths without replay keep
+    # the large-tile upgrade.
     is_a5 = is_950()
     block_v = min(triton.next_power_of_2(value_dim), RECOVERSSM_VALUE_TILE)
     has_replay = replay_commit_lens is not None
-    caps_large_tile = has_replay and replay_align
+    caps_large_tile = has_replay
     if (
         is_a5
         and not caps_large_tile
@@ -1240,7 +1267,11 @@ def kda_recoverssm_verify(
         USE_LOWER_BOUND=lower_bound is not None,
         ALIGN_MODE=replay_align,
         SPEC_QUERY_LEN=spec_query_len,
-        UNROLL_REPLAY=is_a5,
+        # The unrolled replay is a static-expansion trade: unrolling drops the
+        # dynamic loop bound but multiplies the kernel's code footprint and
+        # compile-time resource, which inflates the whole verify's UB pressure.
+        # Keep the runtime bound (D); flip to is_a5 to restore the old unroll.
+        UNROLL_REPLAY=False,
         STORE_RAW_GATE=store_raw_gate or decay_cache is None or not is_a5,
         decay_cache_ptr=decay_cache,
         normalized_key_cache_ptr=normalized_key_cache,
