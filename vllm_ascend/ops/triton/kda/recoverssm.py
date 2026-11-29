@@ -32,15 +32,19 @@ RECOVERSSM_LARGE_TILE_MIN_PROGRAMS = 96
 RECOVERSSM_CONV_TILE = 4096
 RECOVERSSM_CONV_STRIDED_TILE = 256
 
-# Replay tuning knobs for perf sweeps; both default to the tuned baseline.
+# Replay tuning knobs for perf sweeps; all default to the tuned baseline.
 # SMALL_TILE caps the value tile (BV=64) for every fused replay instead of only
 # the aligned path. It doubles the program count but also doubles the K-side
 # (q/k/gate/decay) loads per token; measured on a 56-vector-core 950DT it loses
 # ~40% because the BV=128 grid already saturates the cores.
 # NO_UNROLL keeps the replay's runtime loop bound instead of statically
 # unrolling SPEC_QUERY_LEN steps.
+# NUM_WARPS / NUM_STAGES override the fused-replay verify specialization's
+# launch config (the plain verify keeps 4 / 2).
 _RECOVERSSM_REPLAY_SMALL_TILE = os.environ.get("VLLM_ASCEND_KDA_REPLAY_SMALL_TILE", "0") == "1"
 _RECOVERSSM_REPLAY_NO_UNROLL = os.environ.get("VLLM_ASCEND_KDA_REPLAY_NO_UNROLL", "0") == "1"
+_RECOVERSSM_REPLAY_NUM_WARPS = int(os.environ.get("VLLM_ASCEND_KDA_REPLAY_NUM_WARPS", "4"))
+_RECOVERSSM_REPLAY_NUM_STAGES = int(os.environ.get("VLLM_ASCEND_KDA_REPLAY_NUM_STAGES", "2"))
 
 
 @triton.jit
@@ -1269,8 +1273,11 @@ def kda_recoverssm_verify(
         STORE_RAW_GATE=store_raw_gate or decay_cache is None or not is_a5,
         decay_cache_ptr=decay_cache,
         normalized_key_cache_ptr=normalized_key_cache,
-        num_warps=4,
-        num_stages=2,
+        # The tuning knobs apply to the fused-replay specialization only; the
+        # plain verify keeps its tuned defaults so the bench's immediate path
+        # stays the control.
+        num_warps=_RECOVERSSM_REPLAY_NUM_WARPS if has_replay else 4,
+        num_stages=_RECOVERSSM_REPLAY_NUM_STAGES if has_replay else 2,
     )
     return out
 
