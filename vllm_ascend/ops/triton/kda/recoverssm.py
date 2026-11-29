@@ -50,7 +50,19 @@ _RECOVERSSM_REPLAY_NUM_STAGES = int(os.environ.get("VLLM_ASCEND_KDA_REPLAY_NUM_S
 # scattered loads, and the token fma chain moves to the cube units. It needs
 # the fused replay's bfloat16 vector records, the non-aligned in-place plan,
 # and dot-eligible tiles; anything else keeps the serial replay.
+# The remaining knobs ablate the matmul form's primitives for perf triage:
+# DOT_PREC=fast swaps the ieee fp32 dot for a native bf16 dot (diagnostic
+# only - it re-rounds the fp32 corrections), BT raises the replay tile height
+# and the dot's contraction to the chunk kernels' proven 64, and BLOCK_LOADS=1
+# loads the records through make_block_ptr + tl.where like chunk_delta_h.
 _RECOVERSSM_REPLAY_MATMUL_FOLD = os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL", "0") == "1"
+_RECOVERSSM_REPLAY_MATMUL_DOT_IEEE = (
+    os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL_DOT_PREC", "ieee") != "fast"
+)
+_RECOVERSSM_REPLAY_MATMUL_BT = int(os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL_BT", "16"))
+_RECOVERSSM_REPLAY_MATMUL_BLOCK_LOADS = (
+    os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL_BLOCK_LOADS", "0") == "1"
+)
 
 
 @triton.jit
@@ -151,6 +163,8 @@ def _kda_recoverssm_verify_kernel(
     UNROLL_REPLAY: tl.constexpr,
     MATMUL_FOLD: tl.constexpr,
     BT: tl.constexpr,
+    DOT_IEEE: tl.constexpr,
+    BLOCK_LOADS: tl.constexpr,
     decay_cache_ptr=None,
     normalized_key_cache_ptr=None,
     STORE_RAW_GATE: tl.constexpr = True,
@@ -291,35 +305,77 @@ def _kda_recoverssm_verify_kernel(
                         record_mask = tl.broadcast_to(row_valid[:, None], (BT, BK))
                     else:
                         record_mask = row_valid[:, None] & mask_k[None, :]
-                    log_decay = tl.log(
-                        tl.load(
-                            replay_decay_ptr + offs_t[:, None] * K + offs_k[None, :],
-                            mask=record_mask,
-                            other=1.0,
-                        ).to(tl.float32)
-                    )
-                    normalized_keys = tl.load(
-                        replay_normalized_key_ptr + offs_t[:, None] * K + offs_k[None, :],
-                        mask=record_mask,
-                        other=0.0,
-                    ).to(tl.float32)
                     if mask_v is None:
                         correction_mask = tl.broadcast_to(row_valid[:, None], (BT, BV))
                     else:
                         correction_mask = row_valid[:, None] & mask_v[None, :]
-                    corrections = tl.load(
-                        replay_correction_ptr
-                        + offs_t[:, None] * stride_correction_pos
-                        + offs_v[None, :] * stride_correction_dim,
-                        mask=correction_mask,
-                        other=0.0,
-                    ).to(tl.float32)
-                    suffix = tl.cumsum(log_decay, axis=0, reverse=True)
-                    weights = normalized_keys * tl.exp(suffix - log_decay)
-                    final_decay = tl.exp(tl.sum(log_decay, axis=0))
-                    final_correction = tl.dot(
-                        tl.trans(corrections), weights, input_precision="ieee"
-                    )
+                    if BLOCK_LOADS:
+                        p_decay = tl.make_block_ptr(
+                            replay_decay_ptr, (SPEC_QUERY_LEN, K), (K, 1), (0, 0), (BT, BK), (1, 0)
+                        )
+                        decay_records = tl.where(
+                            record_mask,
+                            tl.load(p_decay, boundary_check=(0, 1)).to(tl.float32),
+                            1.0,
+                        )
+                        p_key = tl.make_block_ptr(
+                            replay_normalized_key_ptr, (SPEC_QUERY_LEN, K), (K, 1), (0, 0), (BT, BK), (1, 0)
+                        )
+                        normalized_keys = tl.where(
+                            record_mask,
+                            tl.load(p_key, boundary_check=(0, 1)).to(tl.float32),
+                            0.0,
+                        )
+                        p_correction = tl.make_block_ptr(
+                            replay_correction_ptr,
+                            (SPEC_QUERY_LEN, V),
+                            (stride_correction_pos, stride_correction_dim),
+                            (0, pid_v * BV),
+                            (BT, BV),
+                            (1, 0),
+                        )
+                        corrections = tl.where(
+                            correction_mask,
+                            tl.load(p_correction, boundary_check=(0, 1)).to(tl.float32),
+                            0.0,
+                        )
+                    else:
+                        decay_records = tl.load(
+                            replay_decay_ptr + offs_t[:, None] * K + offs_k[None, :],
+                            mask=record_mask,
+                            other=1.0,
+                        ).to(tl.float32)
+                        normalized_keys = tl.load(
+                            replay_normalized_key_ptr + offs_t[:, None] * K + offs_k[None, :],
+                            mask=record_mask,
+                            other=0.0,
+                        ).to(tl.float32)
+                        corrections = tl.load(
+                            replay_correction_ptr
+                            + offs_t[:, None] * stride_correction_pos
+                            + offs_v[None, :] * stride_correction_dim,
+                            mask=correction_mask,
+                            other=0.0,
+                        ).to(tl.float32)
+                    # The suffix decay product comes from a forward scan:
+                    # exp(total - prefix[t]) is exactly exp(sum_{j>t} log d),
+                    # and the padding rows (log 1 == 0) never disturb it.
+                    log_decay = tl.log(decay_records)
+                    prefix = tl.cumsum(log_decay, axis=0)
+                    total = tl.sum(log_decay, axis=0)
+                    weights = normalized_keys * tl.exp(total[None, :] - prefix)
+                    final_decay = tl.exp(total)
+                    if DOT_IEEE:
+                        final_correction = tl.dot(
+                            tl.trans(corrections), weights, input_precision="ieee"
+                        )
+                    else:
+                        # Diagnostic fast path: a native bf16 dot that
+                        # re-rounds the fp32 corrections.
+                        final_correction = tl.dot(
+                            tl.trans(corrections).to(tl.bfloat16),
+                            weights.to(tl.bfloat16),
+                        )
                 # The replay keeps a runtime bound to bound UB use and kernel
                 # code size; the unrolled form is a trade of code footprint and
                 # compile-time resource for a dropped dynamic loop bound.
@@ -1280,7 +1336,11 @@ def kda_recoverssm_verify(
         and block_k >= 16
         and block_v >= 16
     )
-    block_t = max(16, triton.next_power_of_2(spec_query_len))
+    # The ablation knobs stay off without the matmul fold so the plain verify
+    # keeps its specialization key.
+    dot_ieee = matmul_fold and _RECOVERSSM_REPLAY_MATMUL_DOT_IEEE
+    block_loads = matmul_fold and _RECOVERSSM_REPLAY_MATMUL_BLOCK_LOADS
+    block_t = max(16, _RECOVERSSM_REPLAY_MATMUL_BT, triton.next_power_of_2(spec_query_len))
     grid = (triton.cdiv(value_dim, block_v), num_heads, batch)
     _kda_recoverssm_verify_kernel[grid](
         q,
@@ -1336,6 +1396,8 @@ def kda_recoverssm_verify(
         UNROLL_REPLAY=is_a5 and not _RECOVERSSM_REPLAY_NO_UNROLL,
         MATMUL_FOLD=matmul_fold,
         BT=block_t,
+        DOT_IEEE=dot_ieee,
+        BLOCK_LOADS=block_loads,
         STORE_RAW_GATE=store_raw_gate or decay_cache is None or not is_a5,
         decay_cache_ptr=decay_cache,
         normalized_key_cache_ptr=normalized_key_cache,
