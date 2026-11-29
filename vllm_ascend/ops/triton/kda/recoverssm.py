@@ -396,23 +396,21 @@ def _kda_recoverssm_verify_kernel(
                         # Vector-core correction sum: the dot's ~0.25 us
                         # per-program overhead dwarfs its compute, so the
                         # records stay on the loaded tiles and each accepted
-                        # token adds one rank-1 update pulled out by row. The
-                        # tiles transpose once up front and rows come out as
-                        # axis-1 sums: an axis-0 sum lowers to a per-call
-                        # transpose through UB, which is what cost the first
-                        # rows form 12 us per token. The loop keeps a runtime
-                        # bound like the serial replay's folded form: a static
-                        # unroll multi-buffers every step's staging in UB and
-                        # overflows the 248 KiB A5 budget.
-                        corrections_T = tl.trans(corrections)
-                        weights_T = tl.trans(weights)
+                        # token adds one rank-1 update pulled out by row.
+                        # The loop keeps a runtime bound like the serial
+                        # replay's folded form: a static unroll multi-buffers
+                        # every step's staging in UB and overflows the
+                        # 248 KiB A5 budget. This is the rows form's fastest
+                        # measured variant: hoisting tl.trans out of the loop
+                        # and summing along axis 1 came back ~5x worse, so
+                        # the axis-0 extraction stays.
                         final_correction = tl.zeros([BV, BK], tl.float32)
                         for t in range(0, replay_len):
                             c_t = tl.sum(
-                                tl.where(offs_t[None, :] == t, corrections_T, 0.0), axis=1
+                                tl.where(offs_t[:, None] == t, corrections, 0.0), axis=0
                             )
                             w_t = tl.sum(
-                                tl.where(offs_t[None, :] == t, weights_T, 0.0), axis=1
+                                tl.where(offs_t[:, None] == t, weights, 0.0), axis=0
                             )
                             final_correction += c_t[:, None] * w_t[None, :]
                     elif ACC:
