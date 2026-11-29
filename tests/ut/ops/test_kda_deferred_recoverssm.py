@@ -419,9 +419,6 @@ def test_fused_verify_matches_flush_then_verify(decay: bool):
                 normalized_key_cache=layer.kv_cache[5],
                 store_raw_gate=False,
             )
-            # The vector records replace the raw-key records; mark kg so the
-            # post-run check can prove the dead key store stays dead.
-            layer.kv_cache[3].fill_(-256.0)
         out = kda_recoverssm_verify(
             q, k, v, raw_g, raw_beta,
             layer.A_log.reshape(-1),
@@ -460,16 +457,9 @@ def test_fused_verify_matches_flush_then_verify(decay: bool):
     torch.testing.assert_close(
         corr_fused.double().cpu(), corr_ref.double().cpu(), rtol=1e-3, atol=1e-3
     )
-    if decay:
-        # The raw-key record is dead with the vector records: both runs must
-        # leave the sentinel untouched.
-        sentinel = torch.full_like(kg_fused, -256.0)
-        torch.testing.assert_close(kg_fused.double().cpu(), sentinel.double().cpu())
-        torch.testing.assert_close(kg_ref.double().cpu(), sentinel.double().cpu())
-    else:
-        torch.testing.assert_close(
-            kg_fused.double().cpu(), kg_ref.double().cpu(), rtol=1e-3, atol=1e-3
-        )
+    torch.testing.assert_close(
+        kg_fused.double().cpu(), kg_ref.double().cpu(), rtol=1e-3, atol=1e-3
+    )
 
     print("[PASS] fused verify: matches flush + stock verify")
 

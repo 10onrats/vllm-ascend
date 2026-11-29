@@ -418,28 +418,23 @@ def _kda_recoverssm_verify_kernel(
                         normalized_k,
                         mask=mask_k,
                     )
-            if STORE_RAW_GATE or normalized_key_cache_ptr is None:
-                kg_ptr = (
-                    kg_cache_ptr
-                    + record_row * stride_kg_block
-                    + pid_h * stride_kg_head
-                    + token_offset * stride_kg_pos
+            kg_ptr = (
+                kg_cache_ptr
+                + record_row * stride_kg_block
+                + pid_h * stride_kg_head
+                + token_offset * stride_kg_pos
+            )
+            tl.store(
+                kg_ptr + offs_k * stride_kg_dim,
+                k,
+                mask=mask_k,
+            )
+            if STORE_RAW_GATE:
+                tl.store(
+                    kg_ptr + (K + offs_k) * stride_kg_dim,
+                    raw_g,
+                    mask=mask_k,
                 )
-                # The fold reads the raw key from kg only when the
-                # normalized-key record is unavailable; with the vector
-                # records the key store is dead work.
-                if normalized_key_cache_ptr is None:
-                    tl.store(
-                        kg_ptr + offs_k * stride_kg_dim,
-                        k,
-                        mask=mask_k,
-                    )
-                if STORE_RAW_GATE:
-                    tl.store(
-                        kg_ptr + (K + offs_k) * stride_kg_dim,
-                        raw_g,
-                        mask=mask_k,
-                    )
     if query_len > 0:
         token_offset = query_len - 1
         token = bos + token_offset
@@ -506,28 +501,23 @@ def _kda_recoverssm_verify_kernel(
                         normalized_k,
                         mask=mask_k,
                     )
-            if STORE_RAW_GATE or normalized_key_cache_ptr is None:
-                kg_ptr = (
-                    kg_cache_ptr
-                    + record_row * stride_kg_block
-                    + pid_h * stride_kg_head
-                    + token_offset * stride_kg_pos
+            kg_ptr = (
+                kg_cache_ptr
+                + record_row * stride_kg_block
+                + pid_h * stride_kg_head
+                + token_offset * stride_kg_pos
+            )
+            tl.store(
+                kg_ptr + offs_k * stride_kg_dim,
+                k,
+                mask=mask_k,
+            )
+            if STORE_RAW_GATE:
+                tl.store(
+                    kg_ptr + (K + offs_k) * stride_kg_dim,
+                    raw_g,
+                    mask=mask_k,
                 )
-                # The fold reads the raw key from kg only when the
-                # normalized-key record is unavailable; with the vector
-                # records the key store is dead work.
-                if normalized_key_cache_ptr is None:
-                    tl.store(
-                        kg_ptr + offs_k * stride_kg_dim,
-                        k,
-                        mask=mask_k,
-                    )
-                if STORE_RAW_GATE:
-                    tl.store(
-                        kg_ptr + (K + offs_k) * stride_kg_dim,
-                        raw_g,
-                        mask=mask_k,
-                    )
 
 
 @triton.heuristics(
