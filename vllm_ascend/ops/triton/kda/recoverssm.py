@@ -59,11 +59,16 @@ _RECOVERSSM_REPLAY_NUM_STAGES = int(os.environ.get("VLLM_ASCEND_KDA_REPLAY_NUM_S
 # separate epilogue add, PROBE=nodot drops the dot to isolate its cost (the
 # folded state is wrong - bench only), and SMALL_OUT caps the value tile at 64
 # to halve the dot's [BV, BK] result.
+# ROWS=1 replaces the dot with a commit_len-bounded rank-1 chain on the
+# vector cores: the dot costs ~0.25 us of per-program overhead times every
+# state tile regardless of its shape, so the cube path cannot pay for a
+# one-dot fold. BT=0 (the default) keeps the dot's 16 floor or, for the rows
+# form, just the spec window.
 _RECOVERSSM_REPLAY_MATMUL_FOLD = os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL", "0") == "1"
 _RECOVERSSM_REPLAY_MATMUL_DOT_IEEE = (
     os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL_DOT_PREC", "ieee") != "fast"
 )
-_RECOVERSSM_REPLAY_MATMUL_BT = int(os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL_BT", "16"))
+_RECOVERSSM_REPLAY_MATMUL_BT = int(os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL_BT", "0"))
 _RECOVERSSM_REPLAY_MATMUL_BLOCK_LOADS = (
     os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL_BLOCK_LOADS", "0") == "1"
 )
@@ -74,6 +79,7 @@ _RECOVERSSM_REPLAY_MATMUL_PROBE_NODOT = (
 _RECOVERSSM_REPLAY_MATMUL_SMALL_OUT = (
     os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL_SMALL_OUT", "0") == "1"
 )
+_RECOVERSSM_REPLAY_MATMUL_ROWS = os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL_ROWS", "0") == "1"
 
 
 @triton.jit
@@ -178,6 +184,7 @@ def _kda_recoverssm_verify_kernel(
     BLOCK_LOADS: tl.constexpr,
     ACC: tl.constexpr,
     PROBE_NODOT: tl.constexpr,
+    ROWS: tl.constexpr,
     decay_cache_ptr=None,
     normalized_key_cache_ptr=None,
     STORE_RAW_GATE: tl.constexpr = True,
@@ -385,6 +392,23 @@ def _kda_recoverssm_verify_kernel(
                         # correction term.
                         poison = (tl.sum(corrections) + tl.sum(weights)) * 1e-30
                         final_correction = tl.zeros([BV, BK], dtype=tl.float32) + poison
+                    elif ROWS:
+                        # Vector-core correction sum: the dot's ~0.25 us
+                        # per-program overhead dwarfs its compute, so the
+                        # records stay on the loaded tiles and each accepted
+                        # token adds one rank-1 update pulled out by row.
+                        # Steps past commit_len are uniform runtime branches
+                        # and skip their updates.
+                        final_correction = tl.zeros([BV, BK], tl.float32)
+                        for t in tl.static_range(BT):
+                            if t < commit_len:
+                                c_t = tl.sum(
+                                    tl.where(offs_t[:, None] == t, corrections, 0.0), axis=0
+                                )
+                                w_t = tl.sum(
+                                    tl.where(offs_t[:, None] == t, weights, 0.0), axis=0
+                                )
+                                final_correction += c_t[:, None] * w_t[None, :]
                     elif ACC:
                         # The decayed checkpoint rides in the dot's accumulator;
                         # the epilogue stores the result without re-materializing
@@ -466,7 +490,7 @@ def _kda_recoverssm_verify_kernel(
                             replay_decay_ptr,
                             replay_normalized_key_ptr,
                         )
-                if ACC and not PROBE_NODOT:
+                if ACC and not PROBE_NODOT and not ROWS:
                     # The accumulator form already folded the decayed
                     # checkpoint into the dot's result.
                     state = final_correction
@@ -1377,11 +1401,17 @@ def kda_recoverssm_verify(
     block_loads = matmul_fold and _RECOVERSSM_REPLAY_MATMUL_BLOCK_LOADS
     matmul_acc = matmul_fold and _RECOVERSSM_REPLAY_MATMUL_ACC
     probe_nodot = matmul_fold and _RECOVERSSM_REPLAY_MATMUL_PROBE_NODOT
+    rows_form = matmul_fold and _RECOVERSSM_REPLAY_MATMUL_ROWS
     if matmul_fold and _RECOVERSSM_REPLAY_MATMUL_SMALL_OUT:
         # Diagnostic: halve every [BV, BK] buffer the fold keeps alive to test
         # whether the large tile overflows the 248 KiB A5 UB and spills.
         block_v = min(block_v, RECOVERSSM_VALUE_TILE)
-    block_t = max(16, _RECOVERSSM_REPLAY_MATMUL_BT, triton.next_power_of_2(spec_query_len))
+    block_t = triton.next_power_of_2(spec_query_len)
+    if rows_form:
+        # No dot to feed: the tile only needs to cover the spec window.
+        block_t = max(2, block_t, _RECOVERSSM_REPLAY_MATMUL_BT)
+    else:
+        block_t = max(16, block_t, _RECOVERSSM_REPLAY_MATMUL_BT)
     grid = (triton.cdiv(value_dim, block_v), num_heads, batch)
     _kda_recoverssm_verify_kernel[grid](
         q,
@@ -1441,6 +1471,7 @@ def kda_recoverssm_verify(
         BLOCK_LOADS=block_loads,
         ACC=matmul_acc,
         PROBE_NODOT=probe_nodot,
+        ROWS=rows_form,
         STORE_RAW_GATE=store_raw_gate or decay_cache is None or not is_a5,
         decay_cache_ptr=decay_cache,
         normalized_key_cache_ptr=normalized_key_cache,

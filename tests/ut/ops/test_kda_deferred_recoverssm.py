@@ -470,20 +470,20 @@ def test_fused_verify_matches_flush_then_verify(decay: bool):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("acc", [False, True])
+@pytest.mark.parametrize("rows", [False, True])
 @pytest.mark.parametrize("block_loads", [False, True])
 @pytest.mark.parametrize(
     "pending_lens",
     [(SPEC_QUERY_LEN, 1), (1, SPEC_QUERY_LEN), (SPEC_QUERY_LEN - 1, 2)],
 )
-def test_matmul_fold_matches_serial_replay(pending_lens, block_loads, acc):
-    """``VLLM_ASCEND_KDA_REPLAY_MATMUL``'s scan+dot fold must match the serial fold.
+def test_matmul_fold_matches_serial_replay(pending_lens, block_loads, rows):
+    """``VLLM_ASCEND_KDA_REPLAY_MATMUL``'s scan fold must match the serial fold.
 
     Both runs replay the same records through the same fused verify (in both
-    record load forms, with and without the checkpoint folded into the dot's
-    accumulator); only the fold implementation differs, so any mismatch
-    isolates the matmul rewrite. Uses production-like tile sizes so the
-    ``tl.dot`` path is eligible.
+    record load forms, with the correction summed by the dot or by the rows
+    chain); only the fold implementation differs, so any mismatch isolates the
+    matmul rewrite. Uses production-like tile sizes so the ``tl.dot`` path is
+    eligible.
     """
     heads, key_dim, value_dim, spec_q = HEADS, 64, 64, SPEC_QUERY_LEN
     blocks, batch = NUM_BLOCKS, 2
@@ -537,16 +537,16 @@ def test_matmul_fold_matches_serial_replay(pending_lens, block_loads, acc):
     out_ref, ckpt_ref = run()
     saved_fold = recoverssm_module._RECOVERSSM_REPLAY_MATMUL_FOLD
     saved_loads = recoverssm_module._RECOVERSSM_REPLAY_MATMUL_BLOCK_LOADS
-    saved_acc = recoverssm_module._RECOVERSSM_REPLAY_MATMUL_ACC
+    saved_rows = recoverssm_module._RECOVERSSM_REPLAY_MATMUL_ROWS
     recoverssm_module._RECOVERSSM_REPLAY_MATMUL_FOLD = True
     recoverssm_module._RECOVERSSM_REPLAY_MATMUL_BLOCK_LOADS = block_loads
-    recoverssm_module._RECOVERSSM_REPLAY_MATMUL_ACC = acc
+    recoverssm_module._RECOVERSSM_REPLAY_MATMUL_ROWS = rows
     try:
         out_matmul, ckpt_matmul = run()
     finally:
         recoverssm_module._RECOVERSSM_REPLAY_MATMUL_FOLD = saved_fold
         recoverssm_module._RECOVERSSM_REPLAY_MATMUL_BLOCK_LOADS = saved_loads
-        recoverssm_module._RECOVERSSM_REPLAY_MATMUL_ACC = saved_acc
+        recoverssm_module._RECOVERSSM_REPLAY_MATMUL_ROWS = saved_rows
 
     torch.testing.assert_close(
         out_matmul.double().cpu(), out_ref.double().cpu(), rtol=1e-3, atol=1e-3
@@ -556,7 +556,7 @@ def test_matmul_fold_matches_serial_replay(pending_lens, block_loads, acc):
     )
     print(
         f"[PASS] matmul fold matches serial replay "
-        f"(pending={pending_lens}, block_loads={block_loads}, acc={acc})"
+        f"(pending={pending_lens}, block_loads={block_loads}, rows={rows})"
     )
 
 
