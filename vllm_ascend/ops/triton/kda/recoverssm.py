@@ -6,6 +6,7 @@ Adapted from vLLM c4df37dfcc. Preserve its paged-cache strides and public
 verify/commit contracts. Nonzero Q/K vectors are normalized to unit L2 norm.
 """
 
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -30,6 +31,16 @@ RECOVERSSM_VALUE_TILE_LARGE = 128
 RECOVERSSM_LARGE_TILE_MIN_PROGRAMS = 96
 RECOVERSSM_CONV_TILE = 4096
 RECOVERSSM_CONV_STRIDED_TILE = 256
+
+# Replay tuning knobs for perf sweeps; both default to the tuned baseline.
+# SMALL_TILE caps the value tile (BV=64) for every fused replay instead of only
+# the aligned path. It doubles the program count but also doubles the K-side
+# (q/k/gate/decay) loads per token; measured on a 56-vector-core 950DT it loses
+# ~40% because the BV=128 grid already saturates the cores.
+# NO_UNROLL keeps the replay's runtime loop bound instead of statically
+# unrolling SPEC_QUERY_LEN steps.
+_RECOVERSSM_REPLAY_SMALL_TILE = os.environ.get("VLLM_ASCEND_KDA_REPLAY_SMALL_TILE", "0") == "1"
+_RECOVERSSM_REPLAY_NO_UNROLL = os.environ.get("VLLM_ASCEND_KDA_REPLAY_NO_UNROLL", "0") == "1"
 
 
 @triton.jit
@@ -1199,16 +1210,16 @@ def kda_recoverssm_verify(
     # Grid specialization: large tiles halve redundant K-side loads and win once
     # enough programs keep the NPU busy; below that, smaller tiles keep more
     # programs in flight. Measured crossover: 96 programs (batch*heads*V tiles).
-    # Every fused-replay path keeps the fold's accumulators live beside the
-    # token working set, so it caps the value tile instead of taking the large
-    # one: smaller tiles halve the per-program matrix residency and double the
-    # program count, which is what keeps a fat verify with an embedded fold
-    # parallel. The plain verify and the deferred paths without replay keep
-    # the large-tile upgrade.
+    # An aligned fused replay keeps the boundary-correction accumulator live
+    # beside the checkpoint and the final accumulator, so it caps the value tile
+    # instead of taking the large one; the plain and non-aligned fused paths stay
+    # at the stock verify's matrix count and keep the large-tile upgrade.
+    # VLLM_ASCEND_KDA_REPLAY_SMALL_TILE=1 extends that cap to every fused
+    # replay, doubling the program count at the price of doubled K-side loads.
     is_a5 = is_950()
     block_v = min(triton.next_power_of_2(value_dim), RECOVERSSM_VALUE_TILE)
     has_replay = replay_commit_lens is not None
-    caps_large_tile = has_replay
+    caps_large_tile = has_replay and (replay_align or _RECOVERSSM_REPLAY_SMALL_TILE)
     if (
         is_a5
         and not caps_large_tile
@@ -1267,11 +1278,10 @@ def kda_recoverssm_verify(
         USE_LOWER_BOUND=lower_bound is not None,
         ALIGN_MODE=replay_align,
         SPEC_QUERY_LEN=spec_query_len,
-        # The unrolled replay is a static-expansion trade: unrolling drops the
-        # dynamic loop bound but multiplies the kernel's code footprint and
-        # compile-time resource, which inflates the whole verify's UB pressure.
-        # Keep the runtime bound (D); flip to is_a5 to restore the old unroll.
-        UNROLL_REPLAY=False,
+        # The replay's static expansion is a trade of kernel code footprint and
+        # compile-time resource for a dropped dynamic loop bound. VLLM_ASCEND_
+        # KDA_REPLAY_NO_UNROLL=1 keeps the runtime bound instead.
+        UNROLL_REPLAY=is_a5 and not _RECOVERSSM_REPLAY_NO_UNROLL,
         STORE_RAW_GATE=store_raw_gate or decay_cache is None or not is_a5,
         decay_cache_ptr=decay_cache,
         normalized_key_cache_ptr=normalized_key_cache,
