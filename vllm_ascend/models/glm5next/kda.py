@@ -228,9 +228,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             # float32 correction and activation key/gate records into the page.
             dtypes = (*dtypes, torch.float32, get_kv_cache_torch_dtype("auto", self.model_config.dtype))
             if is_950():
-                # A5 appends the fp32 decay and normalized-key vector records
-                # the commit consumes instead of recomputing the per-token gate.
-                dtypes = (*dtypes, torch.float32, torch.float32)
+                # A5 appends the bfloat16 decay and normalized-key vector
+                # records the commit promotes to FP32 instead of recomputing
+                # the per-token gate.
+                dtypes = (*dtypes, torch.bfloat16, torch.bfloat16)
         return dtypes
 
     def get_state_shape(

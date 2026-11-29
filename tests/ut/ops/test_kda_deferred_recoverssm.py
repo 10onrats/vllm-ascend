@@ -70,7 +70,7 @@ def _make_layer(
     The context requires ``layer.kv_cache`` to be a 4-tuple of:
         (conv_state, state_checkpoint, correction_cache, key_gate_cache)
     plus A_log, dt_bias, local_num_heads, head_dim, gate_lower_bound.
-    With ``decay`` it becomes a 6-tuple appending the fp32 decay and
+    With ``decay`` it becomes a 6-tuple appending the bfloat16 decay and
     normalized-key vector records (the A5 pages' extra entries).
 
     ``records`` sizes the correction/key-gate pool independently of the
@@ -97,8 +97,8 @@ def _make_layer(
     kg_cache = randn(record_rows_capacity, heads, spec_q, 2 * key_dim)
     kv_cache = [conv_state, checkpoint, correction, kg_cache]
     if decay:
-        kv_cache.append(randn(record_rows_capacity, heads, spec_q, key_dim, dtype=torch.float32))
-        kv_cache.append(randn(record_rows_capacity, heads, spec_q, key_dim, dtype=torch.float32))
+        kv_cache.append(randn(record_rows_capacity, heads, spec_q, key_dim, dtype=torch.bfloat16))
+        kv_cache.append(randn(record_rows_capacity, heads, spec_q, key_dim, dtype=torch.bfloat16))
 
     return SimpleNamespace(
         kv_cache=tuple(kv_cache),
@@ -289,7 +289,7 @@ def test_deferred_vs_immediate_equivalence(decay: bool):
     """The end-to-end invariant: deferred path (pending accumulate + flush)
     should produce the same checkpoint as immediate path (commit each step).
 
-    ``decay`` toggles the A5-style fp32 decay/normalized-key vector records
+    ``decay`` toggles the A5-style bfloat16 decay/normalized-key vector records
     that the commit kernel consumes instead of recomputing the per-token
     gate from the raw key/gate record.
 
@@ -374,7 +374,7 @@ def test_fused_verify_matches_flush_then_verify(decay: bool):
 
     Both paths fold the same pending replay into the checkpoint and then run
     the same verify; the fused path does the fold inside the verify kernel.
-    ``decay`` toggles the fp32 vector records the fold and the commit consume.
+    ``decay`` toggles the bfloat16 vector records the fold and the commit consume.
     """
     heads, key_dim, value_dim, spec_q = HEADS, KEY_DIM, VALUE_DIM, SPEC_QUERY_LEN
     blocks, batch = NUM_BLOCKS, 2

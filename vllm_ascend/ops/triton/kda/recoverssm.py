@@ -3,7 +3,7 @@
 """Ascend RecoverSSM verify and batched accepted-state recovery.
 
 Adapted from vLLM c4df37dfcc. Preserve its paged-cache strides and public
-verify/commit contracts. Q/K normalization follows the AscendC KDA kernel.
+verify/commit contracts. Nonzero Q/K vectors are normalized to unit L2 norm.
 """
 
 from collections.abc import Sequence
@@ -18,7 +18,6 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes, get_vectorcore_num, init_device_properties_triton
 
-KDA_L2_NORM_EPS = tl.constexpr(1e-6)
 # Conservative UB budgets in BV x BK FP32 matrix equivalents. Boundary recovery
 # includes final/boundary accumulators and merge temporaries; these estimates
 # are not compiler-reported live-buffer counts.
@@ -34,19 +33,16 @@ RECOVERSSM_CONV_STRIDED_TILE = 256
 
 
 @triton.jit
-def _kda_inverse_norm(norm_square, USE_NORM_EPS: tl.constexpr):
-    # In FLA 26.10.0+feature, A5 divides only rows with a nonzero norm.
-    if USE_NORM_EPS:
-        norm_input = norm_square + KDA_L2_NORM_EPS
-    else:
-        norm_input = tl.where(norm_square > 0.0, norm_square, 1.0)
-    tl.static_assert(norm_input.dtype == tl.float32)
-    return tl.rsqrt(norm_input)
+def _kda_inverse_norm(norm_square):
+    # Only rows with a nonzero norm are divided (aligned with FLA 26.10.0+feature).
+    norm_square = tl.where(norm_square > 0.0, norm_square, 1.0)
+    tl.static_assert(norm_square.dtype == tl.float32)
+    return tl.rsqrt(norm_square)
 
 
 @triton.jit
-def _kda_l2_normalize(vector, USE_NORM_EPS: tl.constexpr):
-    return vector * _kda_inverse_norm(tl.sum(vector * vector), USE_NORM_EPS)
+def _kda_l2_normalize(vector):
+    return vector * _kda_inverse_norm(tl.sum(vector * vector))
 
 
 @triton.jit
@@ -130,7 +126,6 @@ def _kda_recoverssm_verify_kernel(
     HAS_RECORD_INDICES: tl.constexpr,
     HAS_REPLAY: tl.constexpr,
     ALIGN_MODE: tl.constexpr,
-    USE_NORM_EPS: tl.constexpr,
     SPEC_QUERY_LEN: tl.constexpr,
     UNROLL_REPLAY: tl.constexpr,
     decay_cache_ptr=None,
@@ -278,7 +273,6 @@ def _kda_recoverssm_verify_kernel(
                                 boundary_correction,
                                 K,
                                 USE_LOWER_BOUND,
-                                USE_NORM_EPS,
                                 ALIGN_MODE,
                                 replay_decay_ptr,
                                 replay_normalized_key_ptr,
@@ -307,7 +301,6 @@ def _kda_recoverssm_verify_kernel(
                             boundary_correction,
                             K,
                             USE_LOWER_BOUND,
-                            USE_NORM_EPS,
                             ALIGN_MODE,
                             replay_decay_ptr,
                             replay_normalized_key_ptr,
@@ -361,8 +354,8 @@ def _kda_recoverssm_verify_kernel(
             raw_beta_ptr + token * stride_beta_token + pid_h,
         ).to(tl.float32)
 
-        q = _kda_l2_normalize(q, USE_NORM_EPS) * (K**-0.5)
-        normalized_k = _kda_l2_normalize(k, USE_NORM_EPS)
+        q = _kda_l2_normalize(q) * (K**-0.5)
+        normalized_k = _kda_l2_normalize(k)
         gate = _kda_gate(raw_g, dt_bias, A, lower_bound, USE_LOWER_BOUND)
         tl.static_assert(gate.dtype == tl.float32)
         decay = tl.exp(gate)
@@ -445,8 +438,8 @@ def _kda_recoverssm_verify_kernel(
             raw_beta_ptr + token * stride_beta_token + pid_h,
         ).to(tl.float32)
 
-        q = _kda_l2_normalize(q, USE_NORM_EPS) * (K**-0.5)
-        normalized_k = _kda_l2_normalize(k, USE_NORM_EPS)
+        q = _kda_l2_normalize(q) * (K**-0.5)
+        normalized_k = _kda_l2_normalize(k)
         gate = _kda_gate(raw_g, dt_bias, A, lower_bound, USE_LOWER_BOUND)
         tl.static_assert(gate.dtype == tl.float32)
         decay = tl.exp(gate)
@@ -739,7 +732,6 @@ def _accumulate_kda_commit_step(
     boundary_correction,
     K: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
-    USE_NORM_EPS: tl.constexpr,
     ALIGN_MODE: tl.constexpr,
     decay_ptr=None,
     normalized_key_ptr=None,
@@ -755,7 +747,7 @@ def _accumulate_kda_commit_step(
     else:
         normalized_k = tl.load(
             normalized_key_ptr + token_offset * K + offs_k, mask=mask_k, other=0.0 if mask_k is not None else None
-        )
+        ).to(tl.float32)
     correction = tl.load(
         correction_ptr + offs_v * stride_correction_cache_dim,
         mask=mask_v,
@@ -777,9 +769,11 @@ def _accumulate_kda_commit_step(
         tl.static_assert(gate.dtype == tl.float32)
         decay = tl.exp(gate)
     else:
-        decay = tl.load(decay_ptr + token_offset * K + offs_k, mask=mask_k, other=0.0 if mask_k is not None else None)
+        decay = tl.load(
+            decay_ptr + token_offset * K + offs_k, mask=mask_k, other=0.0 if mask_k is not None else None
+        ).to(tl.float32)
     if normalized_key_ptr is None:
-        normalized_k = _kda_l2_normalize(k, USE_NORM_EPS)
+        normalized_k = _kda_l2_normalize(k)
     weighted_k = normalized_k * final_decay
     final_correction = tl.fma(correction[:, None], weighted_k[None, :], final_correction)
     final_decay *= decay
@@ -841,7 +835,6 @@ def _commit_kda_state_kernel(
     BV: tl.constexpr,
     NUM_HEADS: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
-    USE_NORM_EPS: tl.constexpr,
     ALIGN_MODE: tl.constexpr,
     SPEC_QUERY_LEN: tl.constexpr,
     HAS_RECORD_ROWS: tl.constexpr,
@@ -923,7 +916,7 @@ def _commit_kda_state_kernel(
                 ).to(tl.float32)
                 decay_ptr = None
             else:
-                base_addr = tl.load(decay_base_addrs_ptr + pid_l).to(tl.pointer_type(tl.float32))
+                base_addr = tl.load(decay_base_addrs_ptr + pid_l).to(tl.pointer_type(tl.bfloat16))
                 decay_ptr = base_addr + (record_row * NUM_HEADS + pid_h) * SPEC_QUERY_LEN * K
                 A = None
                 dt_bias = None
@@ -934,7 +927,7 @@ def _commit_kda_state_kernel(
 
             normalized_key_ptr = None
             if normalized_key_base_addrs_ptr is not None:
-                key_base_addr = tl.load(normalized_key_base_addrs_ptr + pid_l).to(tl.pointer_type(tl.float32))
+                key_base_addr = tl.load(normalized_key_base_addrs_ptr + pid_l).to(tl.pointer_type(tl.bfloat16))
                 normalized_key_ptr = key_base_addr + (record_row * NUM_HEADS + pid_h) * SPEC_QUERY_LEN * K
             if batch is not None and not ALIGN_MODE:
                 for reverse_offset in tl.static_range(SPEC_QUERY_LEN):
@@ -962,7 +955,6 @@ def _commit_kda_state_kernel(
                                 boundary_correction,
                                 K,
                                 USE_LOWER_BOUND,
-                                USE_NORM_EPS,
                                 ALIGN_MODE,
                                 decay_ptr,
                                 normalized_key_ptr,
@@ -992,7 +984,6 @@ def _commit_kda_state_kernel(
                         boundary_correction,
                         K,
                         USE_LOWER_BOUND,
-                        USE_NORM_EPS,
                         ALIGN_MODE,
                         decay_ptr,
                         normalized_key_ptr,
@@ -1031,7 +1022,7 @@ def _commit_kda_state_kernel(
 def allocate_kda_decay_cache(key_gate: torch.Tensor) -> torch.Tensor | None:
     if not is_950():
         return None
-    return torch.empty((*key_gate.shape[:-1], key_gate.size(-1) // 2), device=key_gate.device, dtype=torch.float32)
+    return torch.empty((*key_gate.shape[:-1], key_gate.size(-1) // 2), device=key_gate.device, dtype=torch.bfloat16)
 
 
 def allocate_kda_verify_caches(key_gate: torch.Tensor) -> tuple[torch.Tensor | None, torch.Tensor | None]:
@@ -1040,8 +1031,8 @@ def allocate_kda_verify_caches(key_gate: torch.Tensor) -> tuple[torch.Tensor | N
 
 
 def _validate_vector_cache(cache: torch.Tensor, shape: tuple[int, ...], device: torch.device) -> None:
-    if cache.shape != shape or cache.dtype != torch.float32 or cache.device != device or not cache.is_contiguous():
-        raise ValueError(f"KDA RecoverSSM vector record needs contiguous FP32 shape {shape} on {device}")
+    if cache.shape != shape or cache.dtype != torch.bfloat16 or cache.device != device or not cache.is_contiguous():
+        raise ValueError(f"KDA RecoverSSM vector record needs contiguous BF16 shape {shape} on {device}")
 
 
 def kda_recoverssm_verify(
@@ -1248,7 +1239,6 @@ def kda_recoverssm_verify(
         BV=block_v,
         USE_LOWER_BOUND=lower_bound is not None,
         ALIGN_MODE=replay_align,
-        USE_NORM_EPS=not is_a5,
         SPEC_QUERY_LEN=spec_query_len,
         UNROLL_REPLAY=is_a5,
         STORE_RAW_GATE=store_raw_gate or decay_cache is None or not is_a5,
@@ -1336,8 +1326,8 @@ class KDARecoverSSMCommitContext:
         checkpoints = [layer.kv_cache[1] for layer in layers]
         correction_caches = [layer.kv_cache[2] for layer in layers]
         kg_caches = [layer.kv_cache[3] for layer in layers]
-        # A5 pages append the fp32 decay and normalized-key vector records the
-        # commit consumes instead of recomputing the per-token gate.
+        # A5 pages append the bfloat16 decay and normalized-key vector records
+        # the commit promotes to FP32 instead of recomputing the per-token gate.
         decay_caches = tuple(
             (layer.kv_cache[4] if len(layer.kv_cache) > 4 else None) for layer in layers
         )
@@ -1763,7 +1753,6 @@ class KDARecoverSSMCommitContext:
             BV=block_v,
             NUM_HEADS=num_heads,
             USE_LOWER_BOUND=self.lower_bound is not None,
-            USE_NORM_EPS=not is_a5,
             decay_base_addrs_ptr=self.decay_base_addrs,
             normalized_key_base_addrs_ptr=self.normalized_key_base_addrs,
             SPEC_QUERY_LEN=self.spec_query_len,

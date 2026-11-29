@@ -35,8 +35,8 @@ from this checkout's operators instead of two checkouts:
   to 1.0 (the accepted tokens are spread across requests as evenly as
   possible, consecutive rows differing by one). K=V=128 throughout.
 * Both paths enable the A5 vector records: the verify kernel stores the
-  fp32 decay and normalized-key records that the fused replay and the
-  commit consume instead of recomputing the per-token gate.
+  bfloat16 decay and normalized-key records that the fused replay and the
+  commit promote to FP32 instead of recomputing the per-token gate.
 
 The deferred path runs in steady state (every verify replays the previous
 step's accepted counts), which is what the engine does between flushes.
@@ -258,9 +258,9 @@ def build_case(shape: tuple, pattern: str, label: str) -> Case:
             (wide_stride, spec_query_len * 2 * key_dim, 2 * key_dim, 1),
         )
         # A5 vector records the fused replay and the commit consume instead of
-        # recomputing the per-token gate; contiguous fp32, no page stride.
+        # recomputing the per-token gate; contiguous bfloat16, no page stride.
         decay = torch.empty(
-            (slots, heads, spec_query_len, key_dim), dtype=torch.float32, device=device
+            (slots, heads, spec_query_len, key_dim), dtype=torch.bfloat16, device=device
         )
         normalized_key = torch.empty_like(decay)
         conv = allocate(
