@@ -97,7 +97,16 @@ def _make_layer(
     kg_cache = randn(record_rows_capacity, heads, spec_q, 2 * key_dim)
     kv_cache = [conv_state, checkpoint, correction, kg_cache]
     if decay:
-        kv_cache.append(randn(record_rows_capacity, heads, spec_q, key_dim, dtype=torch.bfloat16))
+        # Decay records are exp(gate) in production: strictly positive. The
+        # other records are raw activations and stay randn, but a signed
+        # decay sends the matmul fold's log domain to NaN, so the fixture
+        # draws it from [0.1, 1.0) instead.
+        decay_records = (
+            torch.rand(record_rows_capacity, heads, spec_q, key_dim, device=DEVICE, generator=g)
+            * 0.9
+            + 0.1
+        )
+        kv_cache.append(decay_records.to(torch.bfloat16))
         kv_cache.append(randn(record_rows_capacity, heads, spec_q, key_dim, dtype=torch.bfloat16))
 
     return SimpleNamespace(
