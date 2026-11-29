@@ -55,6 +55,10 @@ _RECOVERSSM_REPLAY_NUM_STAGES = int(os.environ.get("VLLM_ASCEND_KDA_REPLAY_NUM_S
 # only - it re-rounds the fp32 corrections), BT raises the replay tile height
 # and the dot's contraction to the chunk kernels' proven 64, and BLOCK_LOADS=1
 # loads the records through make_block_ptr + tl.where like chunk_delta_h.
+# ACC folds the decayed checkpoint into the dot's accumulator instead of a
+# separate epilogue add, PROBE=nodot drops the dot to isolate its cost (the
+# folded state is wrong - bench only), and SMALL_OUT caps the value tile at 64
+# to halve the dot's [BV, BK] result.
 _RECOVERSSM_REPLAY_MATMUL_FOLD = os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL", "0") == "1"
 _RECOVERSSM_REPLAY_MATMUL_DOT_IEEE = (
     os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL_DOT_PREC", "ieee") != "fast"
@@ -62,6 +66,13 @@ _RECOVERSSM_REPLAY_MATMUL_DOT_IEEE = (
 _RECOVERSSM_REPLAY_MATMUL_BT = int(os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL_BT", "16"))
 _RECOVERSSM_REPLAY_MATMUL_BLOCK_LOADS = (
     os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL_BLOCK_LOADS", "0") == "1"
+)
+_RECOVERSSM_REPLAY_MATMUL_ACC = os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL_ACC", "0") == "1"
+_RECOVERSSM_REPLAY_MATMUL_PROBE_NODOT = (
+    os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL_PROBE", "") == "nodot"
+)
+_RECOVERSSM_REPLAY_MATMUL_SMALL_OUT = (
+    os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL_SMALL_OUT", "0") == "1"
 )
 
 
@@ -165,6 +176,8 @@ def _kda_recoverssm_verify_kernel(
     BT: tl.constexpr,
     DOT_IEEE: tl.constexpr,
     BLOCK_LOADS: tl.constexpr,
+    ACC: tl.constexpr,
+    PROBE_NODOT: tl.constexpr,
     decay_cache_ptr=None,
     normalized_key_cache_ptr=None,
     STORE_RAW_GATE: tl.constexpr = True,
@@ -365,7 +378,24 @@ def _kda_recoverssm_verify_kernel(
                     total = tl.sum(log_decay, axis=0)
                     weights = normalized_keys * tl.exp(total[None, :] - prefix)
                     final_decay = tl.exp(total)
-                    if DOT_IEEE:
+                    if PROBE_NODOT:
+                        # Bench-only probe: the poison sums keep the loads and
+                        # the scan alive while the dot and its operand staging
+                        # are removed; the folded state is missing the
+                        # correction term.
+                        poison = (tl.sum(corrections) + tl.sum(weights)) * 1e-30
+                        final_correction = tl.zeros([BV, BK], dtype=tl.float32) + poison
+                    elif ACC:
+                        # The decayed checkpoint rides in the dot's accumulator;
+                        # the epilogue stores the result without re-materializing
+                        # a separate elementwise sum.
+                        final_correction = tl.dot(
+                            tl.trans(corrections),
+                            weights,
+                            acc=initial_state * final_decay[None, :],
+                            input_precision="ieee",
+                        )
+                    elif DOT_IEEE:
                         final_correction = tl.dot(
                             tl.trans(corrections), weights, input_precision="ieee"
                         )
@@ -436,7 +466,12 @@ def _kda_recoverssm_verify_kernel(
                             replay_decay_ptr,
                             replay_normalized_key_ptr,
                         )
-                state = initial_state * final_decay[None, :] + final_correction
+                if ACC and not PROBE_NODOT:
+                    # The accumulator form already folded the decayed
+                    # checkpoint into the dot's result.
+                    state = final_correction
+                else:
+                    state = initial_state * final_decay[None, :] + final_correction
                 final_ptrs = (
                     state_ptr
                     + final_state_idx * stride_state_block
@@ -1340,6 +1375,12 @@ def kda_recoverssm_verify(
     # keeps its specialization key.
     dot_ieee = matmul_fold and _RECOVERSSM_REPLAY_MATMUL_DOT_IEEE
     block_loads = matmul_fold and _RECOVERSSM_REPLAY_MATMUL_BLOCK_LOADS
+    matmul_acc = matmul_fold and _RECOVERSSM_REPLAY_MATMUL_ACC
+    probe_nodot = matmul_fold and _RECOVERSSM_REPLAY_MATMUL_PROBE_NODOT
+    if matmul_fold and _RECOVERSSM_REPLAY_MATMUL_SMALL_OUT:
+        # Diagnostic: halve every [BV, BK] buffer the fold keeps alive to test
+        # whether the large tile overflows the 248 KiB A5 UB and spills.
+        block_v = min(block_v, RECOVERSSM_VALUE_TILE)
     block_t = max(16, _RECOVERSSM_REPLAY_MATMUL_BT, triton.next_power_of_2(spec_query_len))
     grid = (triton.cdiv(value_dim, block_v), num_heads, batch)
     _kda_recoverssm_verify_kernel[grid](
@@ -1398,6 +1439,8 @@ def kda_recoverssm_verify(
         BT=block_t,
         DOT_IEEE=dot_ieee,
         BLOCK_LOADS=block_loads,
+        ACC=matmul_acc,
+        PROBE_NODOT=probe_nodot,
         STORE_RAW_GATE=store_raw_gate or decay_cache is None or not is_a5,
         decay_cache_ptr=decay_cache,
         normalized_key_cache_ptr=normalized_key_cache,

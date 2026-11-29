@@ -470,16 +470,18 @@ def test_fused_verify_matches_flush_then_verify(decay: bool):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("acc", [False, True])
 @pytest.mark.parametrize("block_loads", [False, True])
 @pytest.mark.parametrize(
     "pending_lens",
     [(SPEC_QUERY_LEN, 1), (1, SPEC_QUERY_LEN), (SPEC_QUERY_LEN - 1, 2)],
 )
-def test_matmul_fold_matches_serial_replay(pending_lens, block_loads):
+def test_matmul_fold_matches_serial_replay(pending_lens, block_loads, acc):
     """``VLLM_ASCEND_KDA_REPLAY_MATMUL``'s scan+dot fold must match the serial fold.
 
     Both runs replay the same records through the same fused verify (in both
-    record load forms); only the fold implementation differs, so any mismatch
+    record load forms, with and without the checkpoint folded into the dot's
+    accumulator); only the fold implementation differs, so any mismatch
     isolates the matmul rewrite. Uses production-like tile sizes so the
     ``tl.dot`` path is eligible.
     """
@@ -535,13 +537,16 @@ def test_matmul_fold_matches_serial_replay(pending_lens, block_loads):
     out_ref, ckpt_ref = run()
     saved_fold = recoverssm_module._RECOVERSSM_REPLAY_MATMUL_FOLD
     saved_loads = recoverssm_module._RECOVERSSM_REPLAY_MATMUL_BLOCK_LOADS
+    saved_acc = recoverssm_module._RECOVERSSM_REPLAY_MATMUL_ACC
     recoverssm_module._RECOVERSSM_REPLAY_MATMUL_FOLD = True
     recoverssm_module._RECOVERSSM_REPLAY_MATMUL_BLOCK_LOADS = block_loads
+    recoverssm_module._RECOVERSSM_REPLAY_MATMUL_ACC = acc
     try:
         out_matmul, ckpt_matmul = run()
     finally:
         recoverssm_module._RECOVERSSM_REPLAY_MATMUL_FOLD = saved_fold
         recoverssm_module._RECOVERSSM_REPLAY_MATMUL_BLOCK_LOADS = saved_loads
+        recoverssm_module._RECOVERSSM_REPLAY_MATMUL_ACC = saved_acc
 
     torch.testing.assert_close(
         out_matmul.double().cpu(), out_ref.double().cpu(), rtol=1e-3, atol=1e-3
@@ -551,7 +556,7 @@ def test_matmul_fold_matches_serial_replay(pending_lens, block_loads):
     )
     print(
         f"[PASS] matmul fold matches serial replay "
-        f"(pending={pending_lens}, block_loads={block_loads})"
+        f"(pending={pending_lens}, block_loads={block_loads}, acc={acc})"
     )
 
 
