@@ -31,6 +31,14 @@ from this checkout's operators instead of two checkouts:
   deferred path restores the warmup replay plan from a snapshot instead
   of rebuilding it (the defer kernel zeroes the plan it consumes), so both
   paths replay/commit the same counts every execution.
+* ``--aligned`` runs the immediate commit in its serving (block-table)
+  form: the fold splits into the main launch plus the boundary launch
+  that fires alongside it every step (the fast of the two commit kernels
+  a serving profile shows). ``--crossings`` rows actually cross a mamba
+  block boundary, so the boundary launch folds real work instead of
+  early-exiting; without it the aligned run measures the launch floor.
+  The default keeps the single-launch unaligned form, which does the
+  same total fold minus the boundary launch.
 * ``rate r``: the batch's mean acceptance rate is r, stepping 0.2 from 0.2
   to 1.0 (the accepted tokens are spread across requests as evenly as
   possible, consecutive rows differing by one). K=V=128 throughout.
@@ -83,6 +91,8 @@ SHAPES = (
 LOWER_BOUND = -5.0
 # Recorded serving page strides for the H32/H64 checkpoint pools.
 SERVING_PAGE_STRIDE = {32: 625152, 64: 1250304}
+# Serving's paged mamba cache block size; the aligned commit crosses it.
+MAMBA_BLOCK_SIZE = 256
 PLAN_KERNELS = ("_prepare_commit_plan_kernel", "_compact_conv_state_kernel")
 TRACE_ROOT = "npu_profile_trace"
 TRACE_CSVS = ("kernel_details.csv", "op_summary.csv")
@@ -140,6 +150,9 @@ class Case:
     record_rows: torch.Tensor | None = None
     pending: torch.Tensor | None = None
     plan: tuple[torch.Tensor, ...] | None = field(default=None, repr=False)
+    # Immediate-only: serving passes a block table, so the commit takes its
+    # aligned form and fires the boundary launch next to the main fold.
+    align_commit: dict | None = None
 
     def launch_verify_layer(self, layer) -> None:
         kwargs = {}
@@ -182,7 +195,9 @@ class Case:
                 pending=self.pending,
             )
         else:
-            self.context.commit(self.counts, self.indices, self.starts)
+            self.context.commit(
+                self.counts, self.indices, self.starts, **(self.align_commit or {})
+            )
 
     def step(self) -> None:
         """One engine step (warmup only): compact, verify, commit."""
@@ -217,7 +232,9 @@ class Case:
             layer.kv_cache[0].copy_(initial_conv)
 
 
-def build_case(shape: tuple, pattern: str, label: str) -> Case:
+def build_case(
+    shape: tuple, pattern: str, label: str, aligned: bool = False, crossings: int = 0
+) -> Case:
     batch, num_layers, heads, key_dim, value_dim, spec_query_len = shape
     if key_dim != value_dim:
         raise ValueError("the table only covers square K/V heads")
@@ -312,6 +329,26 @@ def build_case(shape: tuple, pattern: str, label: str) -> Case:
     if label == "deferred":
         case.record_rows = torch.arange(batch, dtype=torch.int32, device=device)
         case.pending = torch.zeros(slots, dtype=torch.int32, device=device)
+    if label == "immediate" and aligned:
+        # Serving's commit runs with a block table: the fold splits into the
+        # main launch plus a boundary launch that fires every step, mostly
+        # to early-exit (the fast of the two commit kernels in a serving
+        # profile). Crossing rows put real fold work into the boundary
+        # launch and need a spare state slot for the new page.
+        if crossings > 2:
+            raise ValueError("at most two crossings fit the spare state slots")
+        block_table = torch.empty((batch, 2), dtype=torch.int32, device=device)
+        block_table[:, 0] = indices
+        block_table[:, 1] = indices
+        num_computed = torch.full((batch,), 128, dtype=torch.int32, device=device)
+        for row, spare in enumerate((0, slots - 1)[:crossings]):
+            num_computed[row] = MAMBA_BLOCK_SIZE - 1
+            block_table[row, 1] = spare
+        case.align_commit = dict(
+            block_table=block_table,
+            num_computed_tokens=num_computed,
+            mamba_block_size=MAMBA_BLOCK_SIZE,
+        )
     return case
 
 
@@ -412,9 +449,11 @@ def _assign_rows(
     rows: list[tuple[str, float, float]],
     sequence: list[str],
     num_layers: int,
+    commits_per_label: dict[str, int] | None = None,
 ) -> dict[str, list]:
-    """Walk the trace in execution order: L verify kernels, then the
-    path's single commit/defer kernel, per execution."""
+    """Walk the trace in execution order: L verify kernels, then the path's
+    commit/defer kernel(s), per execution."""
+    counts = commits_per_label or {"immediate": 1, "deferred": 1}
     records = {label: [] for label in ("immediate", "deferred")}
     position = 0
     for label in sequence:
@@ -428,15 +467,18 @@ def _assign_rows(
                 )
             verify.append(duration)
             position += 1
-        name, duration, _ = rows[position]
-        expected = DEFER_MARK if label == "deferred" else COMMIT_MARK
-        if expected not in name:
-            raise RuntimeError(
-                f"expected a {expected} kernel at trace row {position},"
-                f" got {name!r}"
-            )
-        records[label].append((verify, duration))
-        position += 1
+        commits = []
+        for _ in range(counts[label]):
+            name, duration, _ = rows[position]
+            expected = DEFER_MARK if label == "deferred" else COMMIT_MARK
+            if expected not in name:
+                raise RuntimeError(
+                    f"expected a {expected} kernel at trace row {position},"
+                    f" got {name!r}"
+                )
+            commits.append(duration)
+            position += 1
+        records[label].append((verify, commits))
     if position != len(rows):
         raise RuntimeError(
             f"the trace holds {len(rows)} measured kernels but the run"
@@ -446,22 +488,30 @@ def _assign_rows(
 
 
 def _medians(records: list) -> tuple:
-    verify_means, commit_times, totals = [], [], []
-    for verify_us, commit_us in records:
+    verify_means, commit_times, totals, commit_parts = [], [], [], []
+    for verify_us, commit_part_us in records:
         verify_means.append(statistics.mean(verify_us))
-        commit_times.append(commit_us)
-        totals.append(sum(verify_us) + commit_us)
+        commit_times.append(sum(commit_part_us))
+        totals.append(sum(verify_us) + sum(commit_part_us))
+        commit_parts.append(commit_part_us)
+    part_medians = tuple(
+        statistics.median([parts[i] for parts in commit_parts])
+        for i in range(len(commit_parts[0]))
+    )
     return (
         statistics.median(verify_means),
         statistics.median(commit_times),
         statistics.median(totals),
+        part_medians,
     )
 
 
 @torch.inference_mode()
 def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
     cases = (
-        build_case(shape, pattern, "immediate"),
+        build_case(
+            shape, pattern, "immediate", aligned=args.aligned, crossings=args.crossings
+        ),
         build_case(shape, pattern, "deferred"),
     )
     for case in cases:
@@ -507,7 +557,13 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
                 queue_execution(by_label[label])
         torch.npu.synchronize()
     rows = _new_kernel_rows(TRACE_ROOT, known)
-    records = _assign_rows(rows, sequence, num_layers=len(by_label["immediate"].layers))
+    commits = {"immediate": 2 if args.aligned else 1, "deferred": 1}
+    records = _assign_rows(
+        rows,
+        sequence,
+        num_layers=len(by_label["immediate"].layers),
+        commits_per_label=commits,
+    )
     del cases
     gc.collect()
     torch.npu.empty_cache()
@@ -526,6 +582,19 @@ def parse_args() -> argparse.Namespace:
         help="seconds of warmup per case to settle the frequency governor",
     )
     parser.add_argument("--filter", type=str, help="substring filter for case labels")
+    parser.add_argument(
+        "--aligned",
+        action="store_true",
+        help="run the immediate commit in its serving (block-table) form:"
+        " the boundary launch always fires next to the main fold",
+    )
+    parser.add_argument(
+        "--crossings",
+        type=int,
+        default=0,
+        help="with --aligned: rows whose accepted tokens cross a mamba block"
+        " boundary, putting real fold work into the boundary launch (max 2)",
+    )
     return parser.parse_args()
 
 
@@ -541,6 +610,13 @@ def main() -> None:
     print(f"operators: {recoverssm_module.__file__}")
     print("immediate: plain verify + per-step state commit")
     print("deferred : fused-replay verify + one-warp defer commit")
+    if args.aligned:
+        print(
+            "immediate commit: serving (block-table) form, boundary launch"
+            f" always fires, {args.crossings} crossing rows"
+        )
+    elif args.crossings:
+        raise SystemExit("--crossings needs --aligned")
     print(f"timing: torch_npu.profiler kernel durations (traces in {TRACE_ROOT}/)")
     print(
         f"{args.pairs} ABBA pairs ({2 * args.pairs} executions per path),"
@@ -563,19 +639,30 @@ def main() -> None:
                 f" reduction {reduction:.2f}%",
                 flush=True,
             )
-    print(
+    header = (
         "| B / L / H / Q | Acceptance | immediate verify / layer"
-        " | deferred verify / layer | immediate commit | deferred commit"
-        " | immediate total | deferred total | Total reduction |"
+        " | deferred verify / layer | immediate commit"
     )
-    print("|---|---|---:|---:|---:|---:|---:|---:|---:|")
+    if args.aligned:
+        header += " | boundary launch"
+    header += (
+        " | deferred commit | immediate total | deferred total"
+        " | Total reduction |"
+    )
+    print(header)
+    print("|---|---|" + "---:|" * (8 if args.aligned else 7))
     for label, pattern, imm, deferred, reduction in rows:
-        print(
+        cells = (
             f"| {label} | {pattern} | {imm[0]:.2f} | {deferred[0]:.2f}"
-            f" | {imm[1]:.2f} | {deferred[1]:.2f}"
-            f" | {imm[2]:.2f} | {deferred[2]:.2f}"
+            f" | {imm[1]:.2f}"
+        )
+        if args.aligned:
+            cells += f" | {imm[3][1]:.2f}"
+        cells += (
+            f" | {deferred[1]:.2f} | {imm[2]:.2f} | {deferred[2]:.2f}"
             f" | {reduction:.2f}% |"
         )
+        print(cells)
 
 
 if __name__ == "__main__":
