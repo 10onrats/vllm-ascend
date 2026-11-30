@@ -438,8 +438,90 @@ def _kda_recoverssm_verify_kernel(
                 # code size; the unrolled form is a trade of code footprint and
                 # compile-time resource for a dropped dynamic loop bound.
                 elif UNROLL_REPLAY:
-                    for reverse_offset in tl.static_range(SPEC_QUERY_LEN):
-                        if reverse_offset < commit_len:
+                    # A non-crossing request has no boundary page: fold the
+                    # final state only, skipping the dead boundary FMA the
+                    # shared commit step would otherwise compute and discard.
+                    if (
+                        ALIGN_MODE
+                        and replay_decay_ptr is not None
+                        and replay_normalized_key_ptr is not None
+                        and boundary_state_idx <= null_block_id
+                    ):
+                        for reverse_offset in tl.static_range(SPEC_QUERY_LEN):
+                            if reverse_offset < commit_len:
+                                final_decay, final_correction, boundary_decay, boundary_correction = _accumulate_kda_replay_final_step(
+                                    replay_correction_ptr,
+                                    replay_decay_ptr,
+                                    replay_normalized_key_ptr,
+                                    commit_len - reverse_offset - 1,
+                                    offs_k,
+                                    offs_v,
+                                    mask_k,
+                                    mask_v,
+                                    stride_correction_pos,
+                                    stride_correction_dim,
+                                    final_decay,
+                                    final_correction,
+                                    boundary_decay,
+                                    boundary_correction,
+                                    K,
+                                )
+                    else:
+                        for reverse_offset in tl.static_range(SPEC_QUERY_LEN):
+                            if reverse_offset < commit_len:
+                                final_decay, final_correction, boundary_decay, boundary_correction = _accumulate_kda_commit_step(
+                                    replay_correction_ptr,
+                                    replay_kg_ptr,
+                                    commit_len - reverse_offset - 1,
+                                    offs_k,
+                                    offs_v,
+                                    mask_k,
+                                    mask_v,
+                                    stride_correction_pos,
+                                    stride_correction_dim,
+                                    stride_kg_pos,
+                                    stride_kg_dim,
+                                    A,
+                                    dt_bias,
+                                    lower_bound,
+                                    boundary_recovery_len,
+                                    final_decay,
+                                    final_correction,
+                                    boundary_decay,
+                                    boundary_correction,
+                                    K,
+                                    USE_LOWER_BOUND,
+                                    ALIGN_MODE,
+                                    replay_decay_ptr,
+                                    replay_normalized_key_ptr,
+                                )
+                else:
+                    if (
+                        ALIGN_MODE
+                        and replay_decay_ptr is not None
+                        and replay_normalized_key_ptr is not None
+                        and boundary_state_idx <= null_block_id
+                    ):
+                        for reverse_offset in range(0, tl.minimum(commit_len, SPEC_QUERY_LEN)):
+                            final_decay, final_correction, boundary_decay, boundary_correction = _accumulate_kda_replay_final_step(
+                                replay_correction_ptr,
+                                replay_decay_ptr,
+                                replay_normalized_key_ptr,
+                                commit_len - reverse_offset - 1,
+                                offs_k,
+                                offs_v,
+                                mask_k,
+                                mask_v,
+                                stride_correction_pos,
+                                stride_correction_dim,
+                                final_decay,
+                                final_correction,
+                                boundary_decay,
+                                boundary_correction,
+                                K,
+                            )
+                    else:
+                        for reverse_offset in range(0, tl.minimum(commit_len, SPEC_QUERY_LEN)):
                             final_decay, final_correction, boundary_decay, boundary_correction = _accumulate_kda_commit_step(
                                 replay_correction_ptr,
                                 replay_kg_ptr,
@@ -466,34 +548,6 @@ def _kda_recoverssm_verify_kernel(
                                 replay_decay_ptr,
                                 replay_normalized_key_ptr,
                             )
-                else:
-                    for reverse_offset in range(0, tl.minimum(commit_len, SPEC_QUERY_LEN)):
-                        final_decay, final_correction, boundary_decay, boundary_correction = _accumulate_kda_commit_step(
-                            replay_correction_ptr,
-                            replay_kg_ptr,
-                            commit_len - reverse_offset - 1,
-                            offs_k,
-                            offs_v,
-                            mask_k,
-                            mask_v,
-                            stride_correction_pos,
-                            stride_correction_dim,
-                            stride_kg_pos,
-                            stride_kg_dim,
-                            A,
-                            dt_bias,
-                            lower_bound,
-                            boundary_recovery_len,
-                            final_decay,
-                            final_correction,
-                            boundary_decay,
-                            boundary_correction,
-                            K,
-                            USE_LOWER_BOUND,
-                            ALIGN_MODE,
-                            replay_decay_ptr,
-                            replay_normalized_key_ptr,
-                        )
                 if ACC and not PROBE_NODOT and not ROWS:
                     # The accumulator form already folded the decayed
                     # checkpoint into the dot's result.
@@ -901,6 +955,53 @@ def _compact_conv_state_kernel(
         boundary_state_idx > null_block_id,
         ALIGN_MODE,
     )
+
+
+@triton.jit
+def _accumulate_kda_replay_final_step(
+    correction_ptr,
+    decay_ptr,
+    normalized_key_ptr,
+    token_offset,
+    offs_k,
+    offs_v,
+    mask_k,
+    mask_v,
+    stride_correction_pos,
+    stride_correction_dim,
+    final_decay,
+    final_correction,
+    boundary_decay,
+    boundary_correction,
+    K: tl.constexpr,
+):
+    # Final-only replay step for a non-crossing request: it reads the
+    # precomputed bf16 decay and normalized-key records (the A5 vector
+    # records) and folds one rank-1 update. The boundary accumulators are
+    # returned untouched so the caller keeps one return shape regardless of
+    # the crossing branch, and the shared commit step's dead boundary FMA is
+    # skipped entirely.
+    normalized_k = tl.load(
+        normalized_key_ptr + token_offset * K + offs_k,
+        mask=mask_k,
+        other=0.0 if mask_k is not None else None,
+    ).to(tl.float32)
+    correction = tl.load(
+        correction_ptr
+        + token_offset * stride_correction_pos
+        + offs_v * stride_correction_dim,
+        mask=mask_v,
+        other=0.0 if mask_v is not None else None,
+    ).to(tl.float32)
+    decay = tl.load(
+        decay_ptr + token_offset * K + offs_k,
+        mask=mask_k,
+        other=0.0 if mask_k is not None else None,
+    ).to(tl.float32)
+    weighted_k = normalized_k * final_decay
+    final_correction = tl.fma(correction[:, None], weighted_k[None, :], final_correction)
+    final_decay *= decay
+    return final_decay, final_correction, boundary_decay, boundary_correction
 
 
 @triton.jit
