@@ -45,6 +45,10 @@ _RECOVERSSM_REPLAY_SMALL_TILE = os.environ.get("VLLM_ASCEND_KDA_REPLAY_SMALL_TIL
 _RECOVERSSM_REPLAY_NO_UNROLL = os.environ.get("VLLM_ASCEND_KDA_REPLAY_NO_UNROLL", "0") == "1"
 _RECOVERSSM_REPLAY_NUM_WARPS = int(os.environ.get("VLLM_ASCEND_KDA_REPLAY_NUM_WARPS", "4"))
 _RECOVERSSM_REPLAY_NUM_STAGES = int(os.environ.get("VLLM_ASCEND_KDA_REPLAY_NUM_STAGES", "2"))
+# SKIP_STORE drops the fused replay's final-state store (the folded state is
+# wrong - bench only): it isolates the checkpoint write from the fold's compute
+# so the deferred verify's fixed overhead can be attributed to the store.
+_RECOVERSSM_REPLAY_SKIP_STORE = os.environ.get("VLLM_ASCEND_KDA_REPLAY_SKIP_STORE", "0") == "1"
 # MATMUL_FOLD replaces the serial per-token rank-1 replay with one log-domain
 # suffix scan plus a single tl.dot: three 2-D record loads instead of 3*len
 # scattered loads, and the token fma chain moves to the cube units. It needs
@@ -188,6 +192,7 @@ def _kda_recoverssm_verify_kernel(
     decay_cache_ptr=None,
     normalized_key_cache_ptr=None,
     STORE_RAW_GATE: tl.constexpr = True,
+    SKIP_STORE: tl.constexpr = False,
 ):
     # Advance a register-held checkpoint and record each token's compact
     # correction/key/gate; persistent checkpoint pages remain read-only.
@@ -507,7 +512,8 @@ def _kda_recoverssm_verify_kernel(
                     + offs_v[:, None] * stride_state_v
                     + offs_k[None, :] * stride_state_k
                 )
-                tl.store(final_ptrs, state, mask=mask_state)
+                if not SKIP_STORE:
+                    tl.store(final_ptrs, state, mask=mask_state)
                 if ALIGN_MODE:
                     # Only crossing requests have a boundary page; skip the
                     # dead materialization and store for the rest.
@@ -1477,6 +1483,7 @@ def kda_recoverssm_verify(
         PROBE_NODOT=probe_nodot,
         ROWS=rows_form,
         STORE_RAW_GATE=store_raw_gate or decay_cache is None or not is_a5,
+        SKIP_STORE=has_replay and _RECOVERSSM_REPLAY_SKIP_STORE,
         decay_cache_ptr=decay_cache,
         normalized_key_cache_ptr=normalized_key_cache,
         # The tuning knobs apply to the fused-replay specialization only; the
