@@ -39,6 +39,16 @@ from this checkout's operators instead of two checkouts:
   early-exiting; without it the aligned run measures the launch floor.
   The default keeps the single-launch unaligned form, which does the
   same total fold minus the boundary launch.
+* ``--full-step`` measures each path's complete per-step kernel set as
+  serving runs it, instead of the verify-plus-commit protocol above:
+  the immediate step is verify, then the commit's plan kernel, conv
+  compaction, main fold and aligned boundary launch; the deferred step
+  is the replay plan and conv compaction, then the fused verify, then
+  the defer kernel - the plan is rebuilt from the pending counts every
+  execution, the way the engine rebuilds it every step. Implies
+  ``--aligned``. Serving additionally runs a page-advance postprocess
+  (~2 us, path ownership unconfirmed) and spec-decode bookkeeping both
+  paths pay; those stay outside the table.
 * ``rate r``: the batch's mean acceptance rate is r, stepping 0.2 from 0.2
   to 1.0 (the accepted tokens are spread across requests as evenly as
   possible, consecutive rows differing by one). K=V=128 throughout.
@@ -100,6 +110,9 @@ TRACE_CSVS = ("kernel_details.csv", "op_summary.csv")
 VERIFY_MARK = "recoverssm_verify"
 COMMIT_MARK = "commit_kda_state"
 DEFER_MARK = "defer_commit"
+PLAN_COMMIT_MARK = "prepare_commit_plan"
+PLAN_FLUSH_MARK = "prepare_flush_plan"
+CONV_MARK = "compact_conv_state"
 
 
 def _profiler_options() -> dict:
@@ -410,7 +423,14 @@ def _read_kernel_rows(path: str) -> list[tuple[str, float, float]]:
     if len(records) < 2:
         return []
     header = [column.strip().lower() for column in records[0]]
-    marks = (VERIFY_MARK, COMMIT_MARK, DEFER_MARK)
+    marks = (
+        VERIFY_MARK,
+        COMMIT_MARK,
+        DEFER_MARK,
+        PLAN_COMMIT_MARK,
+        PLAN_FLUSH_MARK,
+        CONV_MARK,
+    )
     # Header spellings differ across CANN versions, so find the kernel
     # name column by the data it carries.
     name_col = None
@@ -445,40 +465,52 @@ def _read_kernel_rows(path: str) -> list[tuple[str, float, float]]:
     return rows
 
 
+def _step_kernels(
+    label: str, num_layers: int, aligned: bool, full_step: bool
+) -> list[str]:
+    """The kernel-name marks one execution launches, in order.
+
+    The protocol runs verify plus the commit/defer kernel(s) only; the full
+    step runs each path's serving sequence: the deferred step plans and
+    compacts before the fused verify consumes the plan, while the immediate
+    step commits after the verify (plan kernel, conv compaction, main fold,
+    and the aligned boundary launch).
+    """
+    if full_step and label == "deferred":
+        return [PLAN_FLUSH_MARK, CONV_MARK] + [VERIFY_MARK] * num_layers + [DEFER_MARK]
+    marks = [VERIFY_MARK] * num_layers
+    if full_step:
+        marks += [PLAN_COMMIT_MARK, CONV_MARK]
+    if label == "deferred":
+        return marks + [DEFER_MARK]
+    return marks + [COMMIT_MARK] * (2 if aligned else 1)
+
+
 def _assign_rows(
     rows: list[tuple[str, float, float]],
     sequence: list[str],
     num_layers: int,
-    commits_per_label: dict[str, int] | None = None,
+    aligned: bool = False,
+    full_step: bool = False,
 ) -> dict[str, list]:
-    """Walk the trace in execution order: L verify kernels, then the path's
-    commit/defer kernel(s), per execution."""
-    counts = commits_per_label or {"immediate": 1, "deferred": 1}
+    """Walk the trace in execution order, per the step's kernel template."""
     records = {label: [] for label in ("immediate", "deferred")}
     position = 0
     for label in sequence:
-        verify = []
-        for _ in range(num_layers):
+        verify, parts = [], []
+        for mark in _step_kernels(label, num_layers, aligned, full_step):
             name, duration, _ = rows[position]
-            if VERIFY_MARK not in name:
+            if mark not in name:
                 raise RuntimeError(
-                    f"expected a verify kernel at trace row {position},"
+                    f"expected a {mark} kernel at trace row {position},"
                     f" got {name!r}"
                 )
-            verify.append(duration)
+            if mark == VERIFY_MARK:
+                verify.append(duration)
+            else:
+                parts.append(duration)
             position += 1
-        commits = []
-        for _ in range(counts[label]):
-            name, duration, _ = rows[position]
-            expected = DEFER_MARK if label == "deferred" else COMMIT_MARK
-            if expected not in name:
-                raise RuntimeError(
-                    f"expected a {expected} kernel at trace row {position},"
-                    f" got {name!r}"
-                )
-            commits.append(duration)
-            position += 1
-        records[label].append((verify, commits))
+        records[label].append((verify, parts))
     if position != len(rows):
         raise RuntimeError(
             f"the trace holds {len(rows)} measured kernels but the run"
@@ -508,9 +540,10 @@ def _medians(records: list) -> tuple:
 
 @torch.inference_mode()
 def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
+    aligned = args.aligned or args.full_step
     cases = (
         build_case(
-            shape, pattern, "immediate", aligned=args.aligned, crossings=args.crossings
+            shape, pattern, "immediate", aligned=aligned, crossings=args.crossings
         ),
         build_case(shape, pattern, "deferred"),
     )
@@ -518,12 +551,14 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
         # Warmup with the real plan kernels: sustained steps settle the
         # card's frequency governor before the timed window, and put the
         # deferred path in steady state (pending = counts) with a valid
-        # plan for the measured executions, where the plan and conv kernels
-        # are skipped and the replay plan is restored from the snapshot.
+        # plan for the measured executions. The protocol mode then skips
+        # the plan and conv kernels while measuring and restores the
+        # replay plan from a snapshot; the full-step mode measures the
+        # same kernel sequence the warmup just ran.
         deadline = time.perf_counter() + args.settle
         while time.perf_counter() < deadline:
             case.step()
-        if case.label == "deferred":
+        if case.label == "deferred" and not args.full_step:
             case.context.compact_conv(case.indices, case.record_rows, case.pending)
             case.snapshot_plan()
         torch.npu.synchronize()
@@ -535,7 +570,12 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
     def queue_execution(case: Case) -> None:
         case.reset_state()
         if case.label == "deferred":
-            case.arm_replay()
+            if args.full_step:
+                # The real step: the replay plan is rebuilt from the pending
+                # counts the previous defer kernel left, then consumed.
+                case.context.compact_conv(case.indices, case.record_rows, case.pending)
+            else:
+                case.arm_replay()
         case.launch_verify()
         case.commit()
 
@@ -547,22 +587,26 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
         sequence += ["immediate", "deferred", "deferred", "immediate"]
     by_label = {case.label: case for case in cases}
     known = _trace_csvs(TRACE_ROOT)
+    skip = (
+        contextlib.nullcontext()
+        if args.full_step
+        else skipped_kernels(recoverssm_module, PLAN_KERNELS)
+    )
     with profile(
         activities=[ProfilerActivity.NPU],
         on_trace_ready=tensorboard_trace_handler(TRACE_ROOT),
         **_profiler_options(),
-    ):
-        with skipped_kernels(recoverssm_module, PLAN_KERNELS):
-            for label in sequence:
-                queue_execution(by_label[label])
+    ), skip:
+        for label in sequence:
+            queue_execution(by_label[label])
         torch.npu.synchronize()
     rows = _new_kernel_rows(TRACE_ROOT, known)
-    commits = {"immediate": 2 if args.aligned else 1, "deferred": 1}
     records = _assign_rows(
         rows,
         sequence,
         num_layers=len(by_label["immediate"].layers),
-        commits_per_label=commits,
+        aligned=aligned,
+        full_step=args.full_step,
     )
     del cases
     gc.collect()
@@ -595,6 +639,13 @@ def parse_args() -> argparse.Namespace:
         help="with --aligned: rows whose accepted tokens cross a mamba block"
         " boundary, putting real fold work into the boundary launch (max 2)",
     )
+    parser.add_argument(
+        "--full-step",
+        action="store_true",
+        help="measure each path's full serving step - plan, conv compaction,"
+        " verify, and the aligned commits / defer - instead of the"
+        " verify-plus-commit-only protocol (implies --aligned)",
+    )
     return parser.parse_args()
 
 
@@ -610,7 +661,14 @@ def main() -> None:
     print(f"operators: {recoverssm_module.__file__}")
     print("immediate: plain verify + per-step state commit")
     print("deferred : fused-replay verify + one-warp defer commit")
-    if args.aligned:
+    if args.full_step:
+        print("full step: plan + conv compaction + verify + commit kernels")
+        print(
+            "immediate: plan + conv + verify + aligned commits (main +"
+            f" boundary); deferred: replay plan + conv + fused verify + defer,"
+            f" {args.crossings} crossing rows"
+        )
+    elif args.aligned:
         print(
             "immediate commit: serving (block-table) form, boundary launch"
             f" always fires, {args.crossings} crossing rows"
@@ -639,6 +697,25 @@ def main() -> None:
                 f" reduction {reduction:.2f}%",
                 flush=True,
             )
+    if args.full_step:
+        print(
+            "| B / L / H / Q | Acceptance | immediate verify / layer"
+            " | deferred verify / layer | immediate prep | immediate commit"
+            " | boundary launch | deferred prep | deferred commit"
+            " | immediate total | deferred total | Total reduction |"
+        )
+        print("|---|---|" + "---:|" * 10)
+        for label, pattern, imm, deferred, reduction in rows:
+            imm_parts, deferred_parts = imm[3], deferred[3]
+            print(
+                f"| {label} | {pattern} | {imm[0]:.2f} | {deferred[0]:.2f}"
+                f" | {imm_parts[0] + imm_parts[1]:.2f}"
+                f" | {imm_parts[2] + imm_parts[3]:.2f} | {imm_parts[3]:.2f}"
+                f" | {deferred_parts[0] + deferred_parts[1]:.2f}"
+                f" | {deferred_parts[2]:.2f}"
+                f" | {imm[2]:.2f} | {deferred[2]:.2f} | {reduction:.2f}% |"
+            )
+        return
     header = (
         "| B / L / H / Q | Acceptance | immediate verify / layer"
         " | deferred verify / layer | immediate commit"
