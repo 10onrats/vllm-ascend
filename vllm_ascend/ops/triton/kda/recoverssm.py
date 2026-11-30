@@ -1484,8 +1484,25 @@ def kda_recoverssm_verify(
         # stays the control.
         num_warps=_RECOVERSSM_REPLAY_NUM_WARPS if has_replay else 4,
         num_stages=_RECOVERSSM_REPLAY_NUM_STAGES if has_replay else 2,
+        **_matmul_fold_pipeline_options(matmul_fold),
     )
     return out
+
+
+def _matmul_fold_pipeline_options(matmul_fold: bool) -> dict:
+    """Triton-Ascend pipeline options for the matmul-fold replay's cube dot.
+
+    The dot form offloads the fold to the cube units, which the serial form's
+    launch config (num_warps / num_stages tuned for a vector FMA chain) does
+    not steer. Give the dot the cube-side options the verified cube operators
+    use, so the fold is judged on a tuned config rather than an inherited one.
+    """
+    if not matmul_fold:
+        return {}
+    return {
+        "multibuffer": True,
+        "tile_mix_cube_loop": 2,
+    }
 
 
 def _conv_compaction_block_d(dim_stride):
