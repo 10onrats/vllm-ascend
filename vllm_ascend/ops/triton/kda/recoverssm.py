@@ -280,7 +280,7 @@ def _kda_recoverssm_verify_kernel(
         # issued last and can overlap the loop's compute (SKIP_STORE still drops
         # it entirely for the store-cost probe). The null sentinel skips the
         # deferred store when there is no fold.
-        commit_store_idx = null_block_id
+        commit_store_idx = null_block_id.to(tl.int64)
         commit_state = state
         if commit_len > 0:
             final_state_idx = tl.load(replay_final_state_indices_ptr + pid_b).to(tl.int64)
