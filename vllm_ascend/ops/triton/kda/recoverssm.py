@@ -235,10 +235,6 @@ def _kda_recoverssm_verify_kernel(
         record_row = state_idx
         if HAS_RECORD_INDICES:
             record_row = tl.load(record_indices_ptr + pid_b).to(tl.int64)
-            # Ascend records have no scratch row: skip padding/capture rows (-1)
-            # instead of writing past the last real request's record row.
-            if record_row < 0:
-                continue
 
         offs_k = tl.arange(0, BK)
         offs_v = pid_v * BV + tl.arange(0, BV)
@@ -261,461 +257,470 @@ def _kda_recoverssm_verify_kernel(
         else:
             mask_state = (offs_v < V)[:, None] & (offs_k < K)[None, :]
 
-        if state_idx <= null_block_id:
-            for token_offset in range(query_len):
-                tl.store(
-                    out_ptr + (bos + token_offset) * stride_out_token + pid_h * V + offs_v,
-                    tl.zeros([BV], dtype=tl.float32),
-                    mask=mask_v,
+        # Ascend records have no scratch row: skip padding/capture rows (-1)
+        # instead of writing past the last real request's record row.  The
+        # guard wraps the whole item because the grid has no per-item early
+        # return in persistent mode (a return would retire the whole core).
+        if HAS_RECORD_INDICES:
+            valid_row = record_row >= 0
+        else:
+            valid_row = True
+
+        if valid_row:
+            if state_idx <= null_block_id:
+                for token_offset in range(query_len):
+                    tl.store(
+                        out_ptr + (bos + token_offset) * stride_out_token + pid_h * V + offs_v,
+                        tl.zeros([BV], dtype=tl.float32),
+                        mask=mask_v,
+                    )
+            if state_idx > null_block_id:
+                state_ptrs = (
+                    state_ptr
+                    + state_idx * stride_state_block
+                    + pid_h * stride_state_head
+                    + offs_v[:, None] * stride_state_v
+                    + offs_k[None, :] * stride_state_k
                 )
-            continue
+                state = tl.load(state_ptrs, mask=mask_state, other=0.0 if mask_state is not None else None).to(tl.float32)
+                a_log = tl.load(A_log_ptr + pid_h).to(tl.float32)
+                tl.static_assert(a_log.dtype == tl.float32)
+                A = tl.exp(a_log)
 
-        state_ptrs = (
-            state_ptr
-            + state_idx * stride_state_block
-            + pid_h * stride_state_head
-            + offs_v[:, None] * stride_state_v
-            + offs_k[None, :] * stride_state_k
-        )
-        state = tl.load(state_ptrs, mask=mask_state, other=0.0 if mask_state is not None else None).to(tl.float32)
-        a_log = tl.load(A_log_ptr + pid_h).to(tl.float32)
-        tl.static_assert(a_log.dtype == tl.float32)
-        A = tl.exp(a_log)
+                # token_offset < query_len always holds inside range(query_len); the
+                # token_valid masks and the tl.where state select are redundant and dropped.
+                dt_bias = tl.load(
+                    dt_bias_ptr + pid_h * K + offs_k,
+                    mask=mask_k,
+                    other=0.0 if mask_k is not None else None,
+                ).to(tl.float32)
 
-        # token_offset < query_len always holds inside range(query_len); the
-        # token_valid masks and the tl.where state select are redundant and dropped.
-        dt_bias = tl.load(
-            dt_bias_ptr + pid_h * K + offs_k,
-            mask=mask_k,
-            other=0.0 if mask_k is not None else None,
-        ).to(tl.float32)
-
-        # Deferred RecoverSSM, fused path: fold the previous step's accepted
-        # tokens into the checkpoint before this verify advances it.  The state is
-        # already in registers, so the replay reuses this load instead of a
-        # separate commit kernel's load + launch.  The load stays a single
-        # top-level site: splitting it per branch makes the Ascend compiler
-        # allocate a separate multi-buffered UB slot per site and overflow the
-        # 248 KiB A5 budget.
-        if HAS_REPLAY:
-            commit_len = tl.load(replay_commit_lens_ptr + pid_b)
-            if commit_len > 0:
-                final_state_idx = tl.load(replay_final_state_indices_ptr + pid_b).to(tl.int64)
-                boundary_state_idx = tl.load(replay_boundary_state_indices_ptr + pid_b).to(tl.int64)
-                boundary_recovery_len = tl.load(replay_boundary_recovery_lens_ptr + pid_b)
-                if final_state_idx > null_block_id:
-                    initial_state = state
-                    replay_correction_ptr = (
-                        correction_cache_ptr
-                        + record_row * stride_correction_block
-                        + pid_h * stride_correction_head
-                    )
-                    replay_kg_ptr = (
-                        kg_cache_ptr
-                        + record_row * stride_kg_block
-                        + pid_h * stride_kg_head
-                    )
-                    # The fused replay consumes the same cached decay and
-                    # normalized keys the commit kernel reads, so it skips the
-                    # per-token normalization and gate recomputation.
-                    replay_decay_ptr = None
-                    replay_normalized_key_ptr = None
-                    if decay_cache_ptr is not None:
-                        replay_decay_ptr = decay_cache_ptr + (
-                            (record_row * num_heads + pid_h) * SPEC_QUERY_LEN * K
-                        )
-                    if normalized_key_cache_ptr is not None:
-                        replay_normalized_key_ptr = normalized_key_cache_ptr + (
-                            (record_row * num_heads + pid_h) * SPEC_QUERY_LEN * K
-                        )
-                    final_decay = tl.full([BK], 1.0, tl.float32)
-                    final_correction = tl.zeros([BV, BK], tl.float32)
-                    if ALIGN_MODE:
-                        boundary_decay = tl.full([BK], 1.0, tl.float32)
-                        boundary_correction = tl.zeros([BV, BK], tl.float32)
-                    else:
-                        # The non-aligned replay writes no boundary snapshot, so a
-                        # full BV x BK placeholder would hold a whole UB matrix for
-                        # a value that is only passed through.
-                        boundary_decay = tl.full([1], 1.0, tl.float32)
-                        boundary_correction = tl.zeros([1, 1], tl.float32)
-                    # VLLM_ASCEND_KDA_REPLAY_MATMUL=1 replaces the serial rank-1
-                    # replay with one log-domain suffix scan plus a single tl.dot:
-                    # three 2-D record loads instead of 3*len scattered loads, and
-                    # the fma chain moves off the vector cores. Padding rows of
-                    # the decay record load as 1.0 keep the suffix scan zero there
-                    # (log 1 == 0).
-                    if MATMUL_FOLD:
-                        replay_len = tl.minimum(commit_len, SPEC_QUERY_LEN)
-                        offs_t = tl.arange(0, BT)
-                        row_valid = offs_t < replay_len
-                        if mask_k is None:
-                            record_mask = tl.broadcast_to(row_valid[:, None], (BT, BK))
-                        else:
-                            record_mask = row_valid[:, None] & mask_k[None, :]
-                        if mask_v is None:
-                            correction_mask = tl.broadcast_to(row_valid[:, None], (BT, BV))
-                        else:
-                            correction_mask = row_valid[:, None] & mask_v[None, :]
-                        if BLOCK_LOADS:
-                            p_decay = tl.make_block_ptr(
-                                replay_decay_ptr, (SPEC_QUERY_LEN, K), (K, 1), (0, 0), (BT, BK), (1, 0)
+                # Deferred RecoverSSM, fused path: fold the previous step's accepted
+                # tokens into the checkpoint before this verify advances it.  The state is
+                # already in registers, so the replay reuses this load instead of a
+                # separate commit kernel's load + launch.  The load stays a single
+                # top-level site: splitting it per branch makes the Ascend compiler
+                # allocate a separate multi-buffered UB slot per site and overflow the
+                # 248 KiB A5 budget.
+                if HAS_REPLAY:
+                    commit_len = tl.load(replay_commit_lens_ptr + pid_b)
+                    if commit_len > 0:
+                        final_state_idx = tl.load(replay_final_state_indices_ptr + pid_b).to(tl.int64)
+                        boundary_state_idx = tl.load(replay_boundary_state_indices_ptr + pid_b).to(tl.int64)
+                        boundary_recovery_len = tl.load(replay_boundary_recovery_lens_ptr + pid_b)
+                        if final_state_idx > null_block_id:
+                            initial_state = state
+                            replay_correction_ptr = (
+                                correction_cache_ptr
+                                + record_row * stride_correction_block
+                                + pid_h * stride_correction_head
                             )
-                            decay_records = tl.where(
-                                record_mask,
-                                tl.load(p_decay, boundary_check=(0, 1)).to(tl.float32),
-                                1.0,
+                            replay_kg_ptr = (
+                                kg_cache_ptr
+                                + record_row * stride_kg_block
+                                + pid_h * stride_kg_head
                             )
-                            p_key = tl.make_block_ptr(
-                                replay_normalized_key_ptr, (SPEC_QUERY_LEN, K), (K, 1), (0, 0), (BT, BK), (1, 0)
-                            )
-                            normalized_keys = tl.where(
-                                record_mask,
-                                tl.load(p_key, boundary_check=(0, 1)).to(tl.float32),
-                                0.0,
-                            )
-                            p_correction = tl.make_block_ptr(
-                                replay_correction_ptr,
-                                (SPEC_QUERY_LEN, V),
-                                (stride_correction_pos, stride_correction_dim),
-                                (0, pid_v * BV),
-                                (BT, BV),
-                                (1, 0),
-                            )
-                            corrections = tl.where(
-                                correction_mask,
-                                tl.load(p_correction, boundary_check=(0, 1)).to(tl.float32),
-                                0.0,
-                            )
-                        else:
-                            decay_records = tl.load(
-                                replay_decay_ptr + offs_t[:, None] * K + offs_k[None, :],
-                                mask=record_mask,
-                                other=1.0,
-                            ).to(tl.float32)
-                            normalized_keys = tl.load(
-                                replay_normalized_key_ptr + offs_t[:, None] * K + offs_k[None, :],
-                                mask=record_mask,
-                                other=0.0,
-                            ).to(tl.float32)
-                            corrections = tl.load(
-                                replay_correction_ptr
-                                + offs_t[:, None] * stride_correction_pos
-                                + offs_v[None, :] * stride_correction_dim,
-                                mask=correction_mask,
-                                other=0.0,
-                            ).to(tl.float32)
-                        # The suffix decay product comes from a forward scan:
-                        # exp(total - prefix[t]) is exactly exp(sum_{j>t} log d),
-                        # and the padding rows (log 1 == 0) never disturb it.
-                        log_decay = tl.log(decay_records)
-                        prefix = tl.cumsum(log_decay, axis=0)
-                        total = tl.sum(log_decay, axis=0)
-                        weights = normalized_keys * tl.exp(total[None, :] - prefix)
-                        final_decay = tl.exp(total)
-                        if PROBE_NODOT:
-                            # Bench-only probe: the poison sums keep the loads and
-                            # the scan alive while the dot and its operand staging
-                            # are removed; the folded state is missing the
-                            # correction term.
-                            poison = (tl.sum(corrections) + tl.sum(weights)) * 1e-30
-                            final_correction = tl.zeros([BV, BK], dtype=tl.float32) + poison
-                        elif ROWS:
-                            # Vector-core correction sum: the dot's ~0.25 us
-                            # per-program overhead dwarfs its compute, so the
-                            # records stay on the loaded tiles and each accepted
-                            # token adds one rank-1 update pulled out by row.
-                            # The loop keeps a runtime bound like the serial
-                            # replay's folded form: a static unroll multi-buffers
-                            # every step's staging in UB and overflows the
-                            # 248 KiB A5 budget. This is the rows form's fastest
-                            # measured variant: hoisting tl.trans out of the loop
-                            # and summing along axis 1 came back ~5x worse, so
-                            # the axis-0 extraction stays.
+                            # The fused replay consumes the same cached decay and
+                            # normalized keys the commit kernel reads, so it skips the
+                            # per-token normalization and gate recomputation.
+                            replay_decay_ptr = None
+                            replay_normalized_key_ptr = None
+                            if decay_cache_ptr is not None:
+                                replay_decay_ptr = decay_cache_ptr + (
+                                    (record_row * num_heads + pid_h) * SPEC_QUERY_LEN * K
+                                )
+                            if normalized_key_cache_ptr is not None:
+                                replay_normalized_key_ptr = normalized_key_cache_ptr + (
+                                    (record_row * num_heads + pid_h) * SPEC_QUERY_LEN * K
+                                )
+                            final_decay = tl.full([BK], 1.0, tl.float32)
                             final_correction = tl.zeros([BV, BK], tl.float32)
-                            for t in range(0, replay_len):
-                                c_t = tl.sum(
-                                    tl.where(offs_t[:, None] == t, corrections, 0.0), axis=0
-                                )
-                                w_t = tl.sum(
-                                    tl.where(offs_t[:, None] == t, weights, 0.0), axis=0
-                                )
-                                final_correction += c_t[:, None] * w_t[None, :]
-                        elif ACC:
-                            # The decayed checkpoint rides in the dot's accumulator;
-                            # the epilogue stores the result without re-materializing
-                            # a separate elementwise sum.
-                            final_correction = tl.dot(
-                                tl.trans(corrections),
-                                weights,
-                                acc=initial_state * final_decay[None, :],
-                                input_precision="ieee",
-                            )
-                        elif DOT_IEEE:
-                            final_correction = tl.dot(
-                                tl.trans(corrections), weights, input_precision="ieee"
-                            )
-                        else:
-                            # Diagnostic fast path: a native bf16 dot that
-                            # re-rounds the fp32 corrections.
-                            final_correction = tl.dot(
-                                tl.trans(corrections).to(tl.bfloat16),
-                                weights.to(tl.bfloat16),
-                            )
-                    # The replay keeps a runtime bound to bound UB use and kernel
-                    # code size; the unrolled form is a trade of code footprint and
-                    # compile-time resource for a dropped dynamic loop bound.
-                    elif UNROLL_REPLAY:
-                        for reverse_offset in tl.static_range(SPEC_QUERY_LEN):
-                            if reverse_offset < commit_len:
-                                final_decay, final_correction, boundary_decay, boundary_correction = _accumulate_kda_commit_step(
-                                    replay_correction_ptr,
-                                    replay_kg_ptr,
-                                    commit_len - reverse_offset - 1,
-                                    offs_k,
-                                    offs_v,
-                                    mask_k,
-                                    mask_v,
-                                    stride_correction_pos,
-                                    stride_correction_dim,
-                                    stride_kg_pos,
-                                    stride_kg_dim,
-                                    A,
-                                    dt_bias,
-                                    lower_bound,
-                                    boundary_recovery_len,
-                                    final_decay,
-                                    final_correction,
-                                    boundary_decay,
-                                    boundary_correction,
-                                    K,
-                                    USE_LOWER_BOUND,
-                                    ALIGN_MODE,
-                                    replay_decay_ptr,
-                                    replay_normalized_key_ptr,
-                                )
-                    else:
-                        for reverse_offset in range(0, tl.minimum(commit_len, SPEC_QUERY_LEN)):
-                            final_decay, final_correction, boundary_decay, boundary_correction = _accumulate_kda_commit_step(
-                                replay_correction_ptr,
-                                replay_kg_ptr,
-                                commit_len - reverse_offset - 1,
-                                offs_k,
-                                offs_v,
-                                mask_k,
-                                mask_v,
-                                stride_correction_pos,
-                                stride_correction_dim,
-                                stride_kg_pos,
-                                stride_kg_dim,
-                                A,
-                                dt_bias,
-                                lower_bound,
-                                boundary_recovery_len,
-                                final_decay,
-                                final_correction,
-                                boundary_decay,
-                                boundary_correction,
-                                K,
-                                USE_LOWER_BOUND,
-                                ALIGN_MODE,
-                                replay_decay_ptr,
-                                replay_normalized_key_ptr,
-                            )
-                    if ACC and not PROBE_NODOT and not ROWS:
-                        # The accumulator form already folded the decayed
-                        # checkpoint into the dot's result.
-                        state = final_correction
-                    else:
-                        state = initial_state * final_decay[None, :] + final_correction
-                    final_ptrs = (
-                        state_ptr
-                        + final_state_idx * stride_state_block
-                        + pid_h * stride_state_head
-                        + offs_v[:, None] * stride_state_v
-                        + offs_k[None, :] * stride_state_k
-                    )
-                    tl.store(final_ptrs, state, mask=mask_state)
-                    if ALIGN_MODE:
-                        # Only crossing requests have a boundary page; skip the
-                        # dead materialization and store for the rest.
-                        if boundary_state_idx > null_block_id:
-                            boundary_ptrs = (
+                            if ALIGN_MODE:
+                                boundary_decay = tl.full([BK], 1.0, tl.float32)
+                                boundary_correction = tl.zeros([BV, BK], tl.float32)
+                            else:
+                                # The non-aligned replay writes no boundary snapshot, so a
+                                # full BV x BK placeholder would hold a whole UB matrix for
+                                # a value that is only passed through.
+                                boundary_decay = tl.full([1], 1.0, tl.float32)
+                                boundary_correction = tl.zeros([1, 1], tl.float32)
+                            # VLLM_ASCEND_KDA_REPLAY_MATMUL=1 replaces the serial rank-1
+                            # replay with one log-domain suffix scan plus a single tl.dot:
+                            # three 2-D record loads instead of 3*len scattered loads, and
+                            # the fma chain moves off the vector cores. Padding rows of
+                            # the decay record load as 1.0 keep the suffix scan zero there
+                            # (log 1 == 0).
+                            if MATMUL_FOLD:
+                                replay_len = tl.minimum(commit_len, SPEC_QUERY_LEN)
+                                offs_t = tl.arange(0, BT)
+                                row_valid = offs_t < replay_len
+                                if mask_k is None:
+                                    record_mask = tl.broadcast_to(row_valid[:, None], (BT, BK))
+                                else:
+                                    record_mask = row_valid[:, None] & mask_k[None, :]
+                                if mask_v is None:
+                                    correction_mask = tl.broadcast_to(row_valid[:, None], (BT, BV))
+                                else:
+                                    correction_mask = row_valid[:, None] & mask_v[None, :]
+                                if BLOCK_LOADS:
+                                    p_decay = tl.make_block_ptr(
+                                        replay_decay_ptr, (SPEC_QUERY_LEN, K), (K, 1), (0, 0), (BT, BK), (1, 0)
+                                    )
+                                    decay_records = tl.where(
+                                        record_mask,
+                                        tl.load(p_decay, boundary_check=(0, 1)).to(tl.float32),
+                                        1.0,
+                                    )
+                                    p_key = tl.make_block_ptr(
+                                        replay_normalized_key_ptr, (SPEC_QUERY_LEN, K), (K, 1), (0, 0), (BT, BK), (1, 0)
+                                    )
+                                    normalized_keys = tl.where(
+                                        record_mask,
+                                        tl.load(p_key, boundary_check=(0, 1)).to(tl.float32),
+                                        0.0,
+                                    )
+                                    p_correction = tl.make_block_ptr(
+                                        replay_correction_ptr,
+                                        (SPEC_QUERY_LEN, V),
+                                        (stride_correction_pos, stride_correction_dim),
+                                        (0, pid_v * BV),
+                                        (BT, BV),
+                                        (1, 0),
+                                    )
+                                    corrections = tl.where(
+                                        correction_mask,
+                                        tl.load(p_correction, boundary_check=(0, 1)).to(tl.float32),
+                                        0.0,
+                                    )
+                                else:
+                                    decay_records = tl.load(
+                                        replay_decay_ptr + offs_t[:, None] * K + offs_k[None, :],
+                                        mask=record_mask,
+                                        other=1.0,
+                                    ).to(tl.float32)
+                                    normalized_keys = tl.load(
+                                        replay_normalized_key_ptr + offs_t[:, None] * K + offs_k[None, :],
+                                        mask=record_mask,
+                                        other=0.0,
+                                    ).to(tl.float32)
+                                    corrections = tl.load(
+                                        replay_correction_ptr
+                                        + offs_t[:, None] * stride_correction_pos
+                                        + offs_v[None, :] * stride_correction_dim,
+                                        mask=correction_mask,
+                                        other=0.0,
+                                    ).to(tl.float32)
+                                # The suffix decay product comes from a forward scan:
+                                # exp(total - prefix[t]) is exactly exp(sum_{j>t} log d),
+                                # and the padding rows (log 1 == 0) never disturb it.
+                                log_decay = tl.log(decay_records)
+                                prefix = tl.cumsum(log_decay, axis=0)
+                                total = tl.sum(log_decay, axis=0)
+                                weights = normalized_keys * tl.exp(total[None, :] - prefix)
+                                final_decay = tl.exp(total)
+                                if PROBE_NODOT:
+                                    # Bench-only probe: the poison sums keep the loads and
+                                    # the scan alive while the dot and its operand staging
+                                    # are removed; the folded state is missing the
+                                    # correction term.
+                                    poison = (tl.sum(corrections) + tl.sum(weights)) * 1e-30
+                                    final_correction = tl.zeros([BV, BK], dtype=tl.float32) + poison
+                                elif ROWS:
+                                    # Vector-core correction sum: the dot's ~0.25 us
+                                    # per-program overhead dwarfs its compute, so the
+                                    # records stay on the loaded tiles and each accepted
+                                    # token adds one rank-1 update pulled out by row.
+                                    # The loop keeps a runtime bound like the serial
+                                    # replay's folded form: a static unroll multi-buffers
+                                    # every step's staging in UB and overflows the
+                                    # 248 KiB A5 budget. This is the rows form's fastest
+                                    # measured variant: hoisting tl.trans out of the loop
+                                    # and summing along axis 1 came back ~5x worse, so
+                                    # the axis-0 extraction stays.
+                                    final_correction = tl.zeros([BV, BK], tl.float32)
+                                    for t in range(0, replay_len):
+                                        c_t = tl.sum(
+                                            tl.where(offs_t[:, None] == t, corrections, 0.0), axis=0
+                                        )
+                                        w_t = tl.sum(
+                                            tl.where(offs_t[:, None] == t, weights, 0.0), axis=0
+                                        )
+                                        final_correction += c_t[:, None] * w_t[None, :]
+                                elif ACC:
+                                    # The decayed checkpoint rides in the dot's accumulator;
+                                    # the epilogue stores the result without re-materializing
+                                    # a separate elementwise sum.
+                                    final_correction = tl.dot(
+                                        tl.trans(corrections),
+                                        weights,
+                                        acc=initial_state * final_decay[None, :],
+                                        input_precision="ieee",
+                                    )
+                                elif DOT_IEEE:
+                                    final_correction = tl.dot(
+                                        tl.trans(corrections), weights, input_precision="ieee"
+                                    )
+                                else:
+                                    # Diagnostic fast path: a native bf16 dot that
+                                    # re-rounds the fp32 corrections.
+                                    final_correction = tl.dot(
+                                        tl.trans(corrections).to(tl.bfloat16),
+                                        weights.to(tl.bfloat16),
+                                    )
+                            # The replay keeps a runtime bound to bound UB use and kernel
+                            # code size; the unrolled form is a trade of code footprint and
+                            # compile-time resource for a dropped dynamic loop bound.
+                            elif UNROLL_REPLAY:
+                                for reverse_offset in tl.static_range(SPEC_QUERY_LEN):
+                                    if reverse_offset < commit_len:
+                                        final_decay, final_correction, boundary_decay, boundary_correction = _accumulate_kda_commit_step(
+                                            replay_correction_ptr,
+                                            replay_kg_ptr,
+                                            commit_len - reverse_offset - 1,
+                                            offs_k,
+                                            offs_v,
+                                            mask_k,
+                                            mask_v,
+                                            stride_correction_pos,
+                                            stride_correction_dim,
+                                            stride_kg_pos,
+                                            stride_kg_dim,
+                                            A,
+                                            dt_bias,
+                                            lower_bound,
+                                            boundary_recovery_len,
+                                            final_decay,
+                                            final_correction,
+                                            boundary_decay,
+                                            boundary_correction,
+                                            K,
+                                            USE_LOWER_BOUND,
+                                            ALIGN_MODE,
+                                            replay_decay_ptr,
+                                            replay_normalized_key_ptr,
+                                        )
+                            else:
+                                for reverse_offset in range(0, tl.minimum(commit_len, SPEC_QUERY_LEN)):
+                                    final_decay, final_correction, boundary_decay, boundary_correction = _accumulate_kda_commit_step(
+                                        replay_correction_ptr,
+                                        replay_kg_ptr,
+                                        commit_len - reverse_offset - 1,
+                                        offs_k,
+                                        offs_v,
+                                        mask_k,
+                                        mask_v,
+                                        stride_correction_pos,
+                                        stride_correction_dim,
+                                        stride_kg_pos,
+                                        stride_kg_dim,
+                                        A,
+                                        dt_bias,
+                                        lower_bound,
+                                        boundary_recovery_len,
+                                        final_decay,
+                                        final_correction,
+                                        boundary_decay,
+                                        boundary_correction,
+                                        K,
+                                        USE_LOWER_BOUND,
+                                        ALIGN_MODE,
+                                        replay_decay_ptr,
+                                        replay_normalized_key_ptr,
+                                    )
+                            if ACC and not PROBE_NODOT and not ROWS:
+                                # The accumulator form already folded the decayed
+                                # checkpoint into the dot's result.
+                                state = final_correction
+                            else:
+                                state = initial_state * final_decay[None, :] + final_correction
+                            final_ptrs = (
                                 state_ptr
-                                + boundary_state_idx * stride_state_block
+                                + final_state_idx * stride_state_block
                                 + pid_h * stride_state_head
                                 + offs_v[:, None] * stride_state_v
                                 + offs_k[None, :] * stride_state_k
                             )
-                            boundary_state = initial_state * boundary_decay[None, :] + boundary_correction
-                            tl.store(boundary_ptrs, boundary_state, mask=mask_state)
+                            tl.store(final_ptrs, state, mask=mask_state)
+                            if ALIGN_MODE:
+                                # Only crossing requests have a boundary page; skip the
+                                # dead materialization and store for the rest.
+                                if boundary_state_idx > null_block_id:
+                                    boundary_ptrs = (
+                                        state_ptr
+                                        + boundary_state_idx * stride_state_block
+                                        + pid_h * stride_state_head
+                                        + offs_v[:, None] * stride_state_v
+                                        + offs_k[None, :] * stride_state_k
+                                    )
+                                    boundary_state = initial_state * boundary_decay[None, :] + boundary_correction
+                                    tl.store(boundary_ptrs, boundary_state, mask=mask_state)
 
-        for token_offset in range(tl.maximum(query_len - 1, 0)):
-            token = bos + token_offset
-            q = tl.load(
-                q_ptr + token * stride_q_token + pid_h * K + offs_k,
-                mask=mask_k,
-                other=0.0 if mask_k is not None else None,
-            ).to(tl.float32)
-            k = tl.load(
-                k_ptr + token * stride_k_token + pid_h * K + offs_k,
-                mask=mask_k,
-                other=0.0 if mask_k is not None else None,
-            ).to(tl.float32)
-            v = tl.load(
-                v_ptr + token * stride_v_token + pid_h * V + offs_v,
-                mask=mask_v,
-                other=0.0 if mask_v is not None else None,
-            ).to(tl.float32)
-            raw_g = tl.load(
-                raw_g_ptr + token * stride_g_token + pid_h * K + offs_k,
-                mask=mask_k,
-                other=0.0 if mask_k is not None else None,
-            ).to(tl.float32)
-            raw_beta = tl.load(
-                raw_beta_ptr + token * stride_beta_token + pid_h,
-            ).to(tl.float32)
+                for token_offset in range(tl.maximum(query_len - 1, 0)):
+                    token = bos + token_offset
+                    q = tl.load(
+                        q_ptr + token * stride_q_token + pid_h * K + offs_k,
+                        mask=mask_k,
+                        other=0.0 if mask_k is not None else None,
+                    ).to(tl.float32)
+                    k = tl.load(
+                        k_ptr + token * stride_k_token + pid_h * K + offs_k,
+                        mask=mask_k,
+                        other=0.0 if mask_k is not None else None,
+                    ).to(tl.float32)
+                    v = tl.load(
+                        v_ptr + token * stride_v_token + pid_h * V + offs_v,
+                        mask=mask_v,
+                        other=0.0 if mask_v is not None else None,
+                    ).to(tl.float32)
+                    raw_g = tl.load(
+                        raw_g_ptr + token * stride_g_token + pid_h * K + offs_k,
+                        mask=mask_k,
+                        other=0.0 if mask_k is not None else None,
+                    ).to(tl.float32)
+                    raw_beta = tl.load(
+                        raw_beta_ptr + token * stride_beta_token + pid_h,
+                    ).to(tl.float32)
 
-            q = _kda_l2_normalize(q) * (K**-0.5)
-            normalized_k = _kda_l2_normalize(k)
-            gate = _kda_gate(raw_g, dt_bias, A, lower_bound, USE_LOWER_BOUND)
-            tl.static_assert(gate.dtype == tl.float32)
-            decay = tl.exp(gate)
-            weighted_k = normalized_k * decay
-            weighted_q = q * decay
-            tl.static_assert(raw_beta.dtype == tl.float32)
-            correction = (v - tl.sum(state * weighted_k[None, :], axis=1)) * tl.sigmoid(raw_beta)
-            out = tl.sum(state * weighted_q[None, :], axis=1) + correction * tl.sum(normalized_k * q)
-            state = state * decay[None, :] + correction[:, None] * normalized_k[None, :]
-            tl.store(
-                out_ptr + token * stride_out_token + pid_h * V + offs_v,
-                out,
-                mask=mask_v,
-            )
+                    q = _kda_l2_normalize(q) * (K**-0.5)
+                    normalized_k = _kda_l2_normalize(k)
+                    gate = _kda_gate(raw_g, dt_bias, A, lower_bound, USE_LOWER_BOUND)
+                    tl.static_assert(gate.dtype == tl.float32)
+                    decay = tl.exp(gate)
+                    weighted_k = normalized_k * decay
+                    weighted_q = q * decay
+                    tl.static_assert(raw_beta.dtype == tl.float32)
+                    correction = (v - tl.sum(state * weighted_k[None, :], axis=1)) * tl.sigmoid(raw_beta)
+                    out = tl.sum(state * weighted_q[None, :], axis=1) + correction * tl.sum(normalized_k * q)
+                    state = state * decay[None, :] + correction[:, None] * normalized_k[None, :]
+                    tl.store(
+                        out_ptr + token * stride_out_token + pid_h * V + offs_v,
+                        out,
+                        mask=mask_v,
+                    )
 
-            correction_ptr = (
-                correction_cache_ptr
-                + record_row * stride_correction_block
-                + pid_h * stride_correction_head
-                + token_offset * stride_correction_pos
-            )
-            tl.store(
-                correction_ptr + offs_v * stride_correction_dim,
-                correction,
-                mask=mask_v,
-            )
-            if pid_v == 0:
-                if decay_cache_ptr is not None:
-                    record = (
-                        record_row * num_heads + pid_h
-                    ) * SPEC_QUERY_LEN + token_offset
-                    tl.store(decay_cache_ptr + record * K + offs_k, decay, mask=mask_k)
-                    if normalized_key_cache_ptr is not None:
+                    correction_ptr = (
+                        correction_cache_ptr
+                        + record_row * stride_correction_block
+                        + pid_h * stride_correction_head
+                        + token_offset * stride_correction_pos
+                    )
+                    tl.store(
+                        correction_ptr + offs_v * stride_correction_dim,
+                        correction,
+                        mask=mask_v,
+                    )
+                    if pid_v == 0:
+                        if decay_cache_ptr is not None:
+                            record = (
+                                record_row * num_heads + pid_h
+                            ) * SPEC_QUERY_LEN + token_offset
+                            tl.store(decay_cache_ptr + record * K + offs_k, decay, mask=mask_k)
+                            if normalized_key_cache_ptr is not None:
+                                tl.store(
+                                    normalized_key_cache_ptr + record * K + offs_k,
+                                    normalized_k,
+                                    mask=mask_k,
+                                )
+                        kg_ptr = (
+                            kg_cache_ptr
+                            + record_row * stride_kg_block
+                            + pid_h * stride_kg_head
+                            + token_offset * stride_kg_pos
+                        )
                         tl.store(
-                            normalized_key_cache_ptr + record * K + offs_k,
-                            normalized_k,
+                            kg_ptr + offs_k * stride_kg_dim,
+                            k,
                             mask=mask_k,
                         )
-                kg_ptr = (
-                    kg_cache_ptr
-                    + record_row * stride_kg_block
-                    + pid_h * stride_kg_head
-                    + token_offset * stride_kg_pos
-                )
-                tl.store(
-                    kg_ptr + offs_k * stride_kg_dim,
-                    k,
-                    mask=mask_k,
-                )
-                if STORE_RAW_GATE:
-                    tl.store(
-                        kg_ptr + (K + offs_k) * stride_kg_dim,
-                        raw_g,
+                        if STORE_RAW_GATE:
+                            tl.store(
+                                kg_ptr + (K + offs_k) * stride_kg_dim,
+                                raw_g,
+                                mask=mask_k,
+                            )
+                if query_len > 0:
+                    token_offset = query_len - 1
+                    token = bos + token_offset
+                    q = tl.load(
+                        q_ptr + token * stride_q_token + pid_h * K + offs_k,
                         mask=mask_k,
+                        other=0.0 if mask_k is not None else None,
+                    ).to(tl.float32)
+                    k = tl.load(
+                        k_ptr + token * stride_k_token + pid_h * K + offs_k,
+                        mask=mask_k,
+                        other=0.0 if mask_k is not None else None,
+                    ).to(tl.float32)
+                    v = tl.load(
+                        v_ptr + token * stride_v_token + pid_h * V + offs_v,
+                        mask=mask_v,
+                        other=0.0 if mask_v is not None else None,
+                    ).to(tl.float32)
+                    raw_g = tl.load(
+                        raw_g_ptr + token * stride_g_token + pid_h * K + offs_k,
+                        mask=mask_k,
+                        other=0.0 if mask_k is not None else None,
+                    ).to(tl.float32)
+                    raw_beta = tl.load(
+                        raw_beta_ptr + token * stride_beta_token + pid_h,
+                    ).to(tl.float32)
+
+                    q = _kda_l2_normalize(q) * (K**-0.5)
+                    normalized_k = _kda_l2_normalize(k)
+                    gate = _kda_gate(raw_g, dt_bias, A, lower_bound, USE_LOWER_BOUND)
+                    tl.static_assert(gate.dtype == tl.float32)
+                    decay = tl.exp(gate)
+                    weighted_k = normalized_k * decay
+                    weighted_q = q * decay
+                    tl.static_assert(raw_beta.dtype == tl.float32)
+                    correction = (v - tl.sum(state * weighted_k[None, :], axis=1)) * tl.sigmoid(raw_beta)
+                    out = tl.sum(state * weighted_q[None, :], axis=1) + correction * tl.sum(normalized_k * q)
+                    tl.store(
+                        out_ptr + token * stride_out_token + pid_h * V + offs_v,
+                        out,
+                        mask=mask_v,
                     )
-        if query_len > 0:
-            token_offset = query_len - 1
-            token = bos + token_offset
-            q = tl.load(
-                q_ptr + token * stride_q_token + pid_h * K + offs_k,
-                mask=mask_k,
-                other=0.0 if mask_k is not None else None,
-            ).to(tl.float32)
-            k = tl.load(
-                k_ptr + token * stride_k_token + pid_h * K + offs_k,
-                mask=mask_k,
-                other=0.0 if mask_k is not None else None,
-            ).to(tl.float32)
-            v = tl.load(
-                v_ptr + token * stride_v_token + pid_h * V + offs_v,
-                mask=mask_v,
-                other=0.0 if mask_v is not None else None,
-            ).to(tl.float32)
-            raw_g = tl.load(
-                raw_g_ptr + token * stride_g_token + pid_h * K + offs_k,
-                mask=mask_k,
-                other=0.0 if mask_k is not None else None,
-            ).to(tl.float32)
-            raw_beta = tl.load(
-                raw_beta_ptr + token * stride_beta_token + pid_h,
-            ).to(tl.float32)
 
-            q = _kda_l2_normalize(q) * (K**-0.5)
-            normalized_k = _kda_l2_normalize(k)
-            gate = _kda_gate(raw_g, dt_bias, A, lower_bound, USE_LOWER_BOUND)
-            tl.static_assert(gate.dtype == tl.float32)
-            decay = tl.exp(gate)
-            weighted_k = normalized_k * decay
-            weighted_q = q * decay
-            tl.static_assert(raw_beta.dtype == tl.float32)
-            correction = (v - tl.sum(state * weighted_k[None, :], axis=1)) * tl.sigmoid(raw_beta)
-            out = tl.sum(state * weighted_q[None, :], axis=1) + correction * tl.sum(normalized_k * q)
-            tl.store(
-                out_ptr + token * stride_out_token + pid_h * V + offs_v,
-                out,
-                mask=mask_v,
-            )
-
-            correction_ptr = (
-                correction_cache_ptr
-                + record_row * stride_correction_block
-                + pid_h * stride_correction_head
-                + token_offset * stride_correction_pos
-            )
-            tl.store(
-                correction_ptr + offs_v * stride_correction_dim,
-                correction,
-                mask=mask_v,
-            )
-            if pid_v == 0:
-                if decay_cache_ptr is not None:
-                    record = (
-                        record_row * num_heads + pid_h
-                    ) * SPEC_QUERY_LEN + token_offset
-                    tl.store(decay_cache_ptr + record * K + offs_k, decay, mask=mask_k)
-                    if normalized_key_cache_ptr is not None:
+                    correction_ptr = (
+                        correction_cache_ptr
+                        + record_row * stride_correction_block
+                        + pid_h * stride_correction_head
+                        + token_offset * stride_correction_pos
+                    )
+                    tl.store(
+                        correction_ptr + offs_v * stride_correction_dim,
+                        correction,
+                        mask=mask_v,
+                    )
+                    if pid_v == 0:
+                        if decay_cache_ptr is not None:
+                            record = (
+                                record_row * num_heads + pid_h
+                            ) * SPEC_QUERY_LEN + token_offset
+                            tl.store(decay_cache_ptr + record * K + offs_k, decay, mask=mask_k)
+                            if normalized_key_cache_ptr is not None:
+                                tl.store(
+                                    normalized_key_cache_ptr + record * K + offs_k,
+                                    normalized_k,
+                                    mask=mask_k,
+                                )
+                        kg_ptr = (
+                            kg_cache_ptr
+                            + record_row * stride_kg_block
+                            + pid_h * stride_kg_head
+                            + token_offset * stride_kg_pos
+                        )
                         tl.store(
-                            normalized_key_cache_ptr + record * K + offs_k,
-                            normalized_k,
+                            kg_ptr + offs_k * stride_kg_dim,
+                            k,
                             mask=mask_k,
                         )
-                kg_ptr = (
-                    kg_cache_ptr
-                    + record_row * stride_kg_block
-                    + pid_h * stride_kg_head
-                    + token_offset * stride_kg_pos
-                )
-                tl.store(
-                    kg_ptr + offs_k * stride_kg_dim,
-                    k,
-                    mask=mask_k,
-                )
-                if STORE_RAW_GATE:
-                    tl.store(
-                        kg_ptr + (K + offs_k) * stride_kg_dim,
-                        raw_g,
-                        mask=mask_k,
-                    )
+                        if STORE_RAW_GATE:
+                            tl.store(
+                                kg_ptr + (K + offs_k) * stride_kg_dim,
+                                raw_g,
+                                mask=mask_k,
+                            )
 
 
 @triton.heuristics(
@@ -1509,8 +1514,8 @@ def kda_recoverssm_verify(
         PROBE_NODOT=probe_nodot,
         ROWS=rows_form,
         PERSISTENT=persistent,
-        NUM_ITEMS=num_items,
-        V_TILES=v_tiles,
+        NUM_ITEMS=num_items if persistent else 1,
+        V_TILES=v_tiles if persistent else 1,
         STORE_RAW_GATE=store_raw_gate or decay_cache is None or not is_a5,
         decay_cache_ptr=decay_cache,
         normalized_key_cache_ptr=normalized_key_cache,
