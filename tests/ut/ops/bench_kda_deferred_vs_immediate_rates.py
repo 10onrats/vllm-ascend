@@ -51,9 +51,6 @@ from this checkout's operators instead of two checkouts:
   additionally runs a page-advance postprocess (~2 us, path ownership
   unconfirmed) and spec-decode bookkeeping both paths pay; those stay
   outside the table.
-* ``--batch N`` reruns the whole table at N batch rows, overriding the
-  built-in tiles - editing SHAPES by hand dirties the checkout and
-  blocks pulls.
 * ``rate r``: the batch's mean acceptance rate is r, stepping 0.2 from 0.2
   to 1.0 (the accepted tokens are spread across requests as evenly as
   possible, consecutive rows differing by one). K=V=128 throughout.
@@ -661,16 +658,7 @@ def parse_args() -> argparse.Namespace:
         " verify, and the aligned commits / defer - instead of the"
         " verify-plus-commit-only protocol (implies --aligned)",
     )
-    parser.add_argument(
-        "--batch",
-        type=int,
-        help="batch rows for every shape, overriding the built-in tiles"
-        " (hand-editing SHAPES dirties the checkout and blocks pulls)",
-    )
-    args = parser.parse_args()
-    if args.batch is not None and args.batch < 1:
-        parser.error("--batch must be at least 1")
-    return args
+    return parser.parse_args()
 
 
 def shape_label(shape: tuple) -> str:
@@ -704,13 +692,8 @@ def main() -> None:
         f"{args.pairs} ABBA pairs ({2 * args.pairs} executions per path),"
         f" {args.settle:.1f}s settle per case"
     )
-    shapes = (
-        SHAPES
-        if args.batch is None
-        else [(args.batch, *shape[1:]) for shape in SHAPES]
-    )
     rows = []
-    for shape in shapes:
+    for shape in SHAPES:
         for rate in RATE_LEVELS:
             pattern = RATE_PATTERN.format(rate=rate)
             label = f"{shape_label(shape)} {pattern}"
