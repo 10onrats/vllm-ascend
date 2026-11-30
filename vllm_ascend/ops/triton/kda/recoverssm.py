@@ -6,7 +6,6 @@ Adapted from vLLM c4df37dfcc. Preserve its paged-cache strides and public
 verify/commit contracts. Nonzero Q/K vectors are normalized to unit L2 norm.
 """
 
-import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -31,59 +30,6 @@ RECOVERSSM_VALUE_TILE_LARGE = 128
 RECOVERSSM_LARGE_TILE_MIN_PROGRAMS = 96
 RECOVERSSM_CONV_TILE = 4096
 RECOVERSSM_CONV_STRIDED_TILE = 256
-
-# Replay tuning knobs for perf sweeps; all default to the tuned baseline.
-# SMALL_TILE caps the value tile (BV=64) for every fused replay instead of only
-# the aligned path. It doubles the program count but also doubles the K-side
-# (q/k/gate/decay) loads per token; measured on a 56-vector-core 950DT it loses
-# ~40% because the BV=128 grid already saturates the cores.
-# NO_UNROLL keeps the replay's runtime loop bound instead of statically
-# unrolling SPEC_QUERY_LEN steps.
-# NUM_WARPS / NUM_STAGES override the fused-replay verify specialization's
-# launch config (the plain verify keeps 4 / 2).
-_RECOVERSSM_REPLAY_SMALL_TILE = os.environ.get("VLLM_ASCEND_KDA_REPLAY_SMALL_TILE", "0") == "1"
-_RECOVERSSM_REPLAY_NO_UNROLL = os.environ.get("VLLM_ASCEND_KDA_REPLAY_NO_UNROLL", "0") == "1"
-_RECOVERSSM_REPLAY_NUM_WARPS = int(os.environ.get("VLLM_ASCEND_KDA_REPLAY_NUM_WARPS", "4"))
-_RECOVERSSM_REPLAY_NUM_STAGES = int(os.environ.get("VLLM_ASCEND_KDA_REPLAY_NUM_STAGES", "2"))
-# SKIP_STORE drops the fused replay's final-state store (the folded state is
-# wrong - bench only): it isolates the checkpoint write from the fold's compute
-# so the deferred verify's fixed overhead can be attributed to the store.
-_RECOVERSSM_REPLAY_SKIP_STORE = os.environ.get("VLLM_ASCEND_KDA_REPLAY_SKIP_STORE", "0") == "1"
-# MATMUL_FOLD replaces the serial per-token rank-1 replay with one log-domain
-# suffix scan plus a single tl.dot: three 2-D record loads instead of 3*len
-# scattered loads, and the token fma chain moves to the cube units. It needs
-# the fused replay's bfloat16 vector records, the non-aligned in-place plan,
-# and dot-eligible tiles; anything else keeps the serial replay.
-# The remaining knobs ablate the matmul form's primitives for perf triage:
-# DOT_PREC=fast swaps the ieee fp32 dot for a native bf16 dot (diagnostic
-# only - it re-rounds the fp32 corrections), BT raises the replay tile height
-# and the dot's contraction to the chunk kernels' proven 64, and BLOCK_LOADS=1
-# loads the records through make_block_ptr + tl.where like chunk_delta_h.
-# ACC folds the decayed checkpoint into the dot's accumulator instead of a
-# separate epilogue add, PROBE=nodot drops the dot to isolate its cost (the
-# folded state is wrong - bench only), and SMALL_OUT caps the value tile at 64
-# to halve the dot's [BV, BK] result.
-# ROWS=1 replaces the dot with a commit_len-bounded rank-1 chain on the
-# vector cores: the dot costs ~0.25 us of per-program overhead times every
-# state tile regardless of its shape, so the cube path cannot pay for a
-# one-dot fold. BT=0 (the default) keeps the dot's 16 floor or, for the rows
-# form, just the spec window.
-_RECOVERSSM_REPLAY_MATMUL_FOLD = os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL", "0") == "1"
-_RECOVERSSM_REPLAY_MATMUL_DOT_IEEE = (
-    os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL_DOT_PREC", "ieee") != "fast"
-)
-_RECOVERSSM_REPLAY_MATMUL_BT = int(os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL_BT", "0"))
-_RECOVERSSM_REPLAY_MATMUL_BLOCK_LOADS = (
-    os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL_BLOCK_LOADS", "0") == "1"
-)
-_RECOVERSSM_REPLAY_MATMUL_ACC = os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL_ACC", "0") == "1"
-_RECOVERSSM_REPLAY_MATMUL_PROBE_NODOT = (
-    os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL_PROBE", "") == "nodot"
-)
-_RECOVERSSM_REPLAY_MATMUL_SMALL_OUT = (
-    os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL_SMALL_OUT", "0") == "1"
-)
-_RECOVERSSM_REPLAY_MATMUL_ROWS = os.environ.get("VLLM_ASCEND_KDA_REPLAY_MATMUL_ROWS", "0") == "1"
 
 
 @triton.jit
@@ -182,17 +128,9 @@ def _kda_recoverssm_verify_kernel(
     ALIGN_MODE: tl.constexpr,
     SPEC_QUERY_LEN: tl.constexpr,
     UNROLL_REPLAY: tl.constexpr,
-    MATMUL_FOLD: tl.constexpr,
-    BT: tl.constexpr,
-    DOT_IEEE: tl.constexpr,
-    BLOCK_LOADS: tl.constexpr,
-    ACC: tl.constexpr,
-    PROBE_NODOT: tl.constexpr,
-    ROWS: tl.constexpr,
     decay_cache_ptr=None,
     normalized_key_cache_ptr=None,
     STORE_RAW_GATE: tl.constexpr = True,
-    SKIP_STORE: tl.constexpr = False,
 ):
     # Advance a register-held checkpoint and record each token's compact
     # correction/key/gate; persistent checkpoint pages remain read-only.
@@ -316,133 +254,10 @@ def _kda_recoverssm_verify_kernel(
                     # a value that is only passed through.
                     boundary_decay = tl.full([1], 1.0, tl.float32)
                     boundary_correction = tl.zeros([1, 1], tl.float32)
-                # VLLM_ASCEND_KDA_REPLAY_MATMUL=1 replaces the serial rank-1
-                # replay with one log-domain suffix scan plus a single tl.dot:
-                # three 2-D record loads instead of 3*len scattered loads, and
-                # the fma chain moves off the vector cores. Padding rows of
-                # the decay record load as 1.0 keep the suffix scan zero there
-                # (log 1 == 0).
-                if MATMUL_FOLD:
-                    replay_len = tl.minimum(commit_len, SPEC_QUERY_LEN)
-                    offs_t = tl.arange(0, BT)
-                    row_valid = offs_t < replay_len
-                    if mask_k is None:
-                        record_mask = tl.broadcast_to(row_valid[:, None], (BT, BK))
-                    else:
-                        record_mask = row_valid[:, None] & mask_k[None, :]
-                    if mask_v is None:
-                        correction_mask = tl.broadcast_to(row_valid[:, None], (BT, BV))
-                    else:
-                        correction_mask = row_valid[:, None] & mask_v[None, :]
-                    if BLOCK_LOADS:
-                        p_decay = tl.make_block_ptr(
-                            replay_decay_ptr, (SPEC_QUERY_LEN, K), (K, 1), (0, 0), (BT, BK), (1, 0)
-                        )
-                        decay_records = tl.where(
-                            record_mask,
-                            tl.load(p_decay, boundary_check=(0, 1)).to(tl.float32),
-                            1.0,
-                        )
-                        p_key = tl.make_block_ptr(
-                            replay_normalized_key_ptr, (SPEC_QUERY_LEN, K), (K, 1), (0, 0), (BT, BK), (1, 0)
-                        )
-                        normalized_keys = tl.where(
-                            record_mask,
-                            tl.load(p_key, boundary_check=(0, 1)).to(tl.float32),
-                            0.0,
-                        )
-                        p_correction = tl.make_block_ptr(
-                            replay_correction_ptr,
-                            (SPEC_QUERY_LEN, V),
-                            (stride_correction_pos, stride_correction_dim),
-                            (0, pid_v * BV),
-                            (BT, BV),
-                            (1, 0),
-                        )
-                        corrections = tl.where(
-                            correction_mask,
-                            tl.load(p_correction, boundary_check=(0, 1)).to(tl.float32),
-                            0.0,
-                        )
-                    else:
-                        decay_records = tl.load(
-                            replay_decay_ptr + offs_t[:, None] * K + offs_k[None, :],
-                            mask=record_mask,
-                            other=1.0,
-                        ).to(tl.float32)
-                        normalized_keys = tl.load(
-                            replay_normalized_key_ptr + offs_t[:, None] * K + offs_k[None, :],
-                            mask=record_mask,
-                            other=0.0,
-                        ).to(tl.float32)
-                        corrections = tl.load(
-                            replay_correction_ptr
-                            + offs_t[:, None] * stride_correction_pos
-                            + offs_v[None, :] * stride_correction_dim,
-                            mask=correction_mask,
-                            other=0.0,
-                        ).to(tl.float32)
-                    # The suffix decay product comes from a forward scan:
-                    # exp(total - prefix[t]) is exactly exp(sum_{j>t} log d),
-                    # and the padding rows (log 1 == 0) never disturb it.
-                    log_decay = tl.log(decay_records)
-                    prefix = tl.cumsum(log_decay, axis=0)
-                    total = tl.sum(log_decay, axis=0)
-                    weights = normalized_keys * tl.exp(total[None, :] - prefix)
-                    final_decay = tl.exp(total)
-                    if PROBE_NODOT:
-                        # Bench-only probe: the poison sums keep the loads and
-                        # the scan alive while the dot and its operand staging
-                        # are removed; the folded state is missing the
-                        # correction term.
-                        poison = (tl.sum(corrections) + tl.sum(weights)) * 1e-30
-                        final_correction = tl.zeros([BV, BK], dtype=tl.float32) + poison
-                    elif ROWS:
-                        # Vector-core correction sum: the dot's ~0.25 us
-                        # per-program overhead dwarfs its compute, so the
-                        # records stay on the loaded tiles and each accepted
-                        # token adds one rank-1 update pulled out by row.
-                        # The loop keeps a runtime bound like the serial
-                        # replay's folded form: a static unroll multi-buffers
-                        # every step's staging in UB and overflows the
-                        # 248 KiB A5 budget. This is the rows form's fastest
-                        # measured variant: hoisting tl.trans out of the loop
-                        # and summing along axis 1 came back ~5x worse, so
-                        # the axis-0 extraction stays.
-                        final_correction = tl.zeros([BV, BK], tl.float32)
-                        for t in range(0, replay_len):
-                            c_t = tl.sum(
-                                tl.where(offs_t[:, None] == t, corrections, 0.0), axis=0
-                            )
-                            w_t = tl.sum(
-                                tl.where(offs_t[:, None] == t, weights, 0.0), axis=0
-                            )
-                            final_correction += c_t[:, None] * w_t[None, :]
-                    elif ACC:
-                        # The decayed checkpoint rides in the dot's accumulator;
-                        # the epilogue stores the result without re-materializing
-                        # a separate elementwise sum.
-                        final_correction = tl.dot(
-                            tl.trans(corrections),
-                            weights,
-                            acc=initial_state * final_decay[None, :],
-                            input_precision="ieee",
-                        )
-                    elif DOT_IEEE:
-                        final_correction = tl.dot(
-                            tl.trans(corrections), weights, input_precision="ieee"
-                        )
-                    else:
-                        # Diagnostic fast path: a native bf16 dot that
-                        # re-rounds the fp32 corrections.
-                        final_correction = tl.dot(
-                            tl.trans(corrections).to(tl.bfloat16),
-                            weights.to(tl.bfloat16),
-                        )
                 # The replay keeps a runtime bound to bound UB use and kernel
                 # code size; the unrolled form is a trade of code footprint and
                 # compile-time resource for a dropped dynamic loop bound.
-                elif UNROLL_REPLAY:
+                if UNROLL_REPLAY:
                     for reverse_offset in tl.static_range(SPEC_QUERY_LEN):
                         if reverse_offset < commit_len:
                             final_decay, final_correction, boundary_decay, boundary_correction = _accumulate_kda_commit_step(
@@ -499,12 +314,7 @@ def _kda_recoverssm_verify_kernel(
                             replay_decay_ptr,
                             replay_normalized_key_ptr,
                         )
-                if ACC and not PROBE_NODOT and not ROWS:
-                    # The accumulator form already folded the decayed
-                    # checkpoint into the dot's result.
-                    state = final_correction
-                else:
-                    state = initial_state * final_decay[None, :] + final_correction
+                state = initial_state * final_decay[None, :] + final_correction
                 final_ptrs = (
                     state_ptr
                     + final_state_idx * stride_state_block
@@ -512,8 +322,7 @@ def _kda_recoverssm_verify_kernel(
                     + offs_v[:, None] * stride_state_v
                     + offs_k[None, :] * stride_state_k
                 )
-                if not SKIP_STORE:
-                    tl.store(final_ptrs, state, mask=mask_state)
+                tl.store(final_ptrs, state, mask=mask_state)
                 if ALIGN_MODE:
                     # Only crossing requests have a boundary page; skip the
                     # dead materialization and store for the rest.
@@ -1378,12 +1187,10 @@ def kda_recoverssm_verify(
     # beside the checkpoint and the final accumulator, so it caps the value tile
     # instead of taking the large one; the plain and non-aligned fused paths stay
     # at the stock verify's matrix count and keep the large-tile upgrade.
-    # VLLM_ASCEND_KDA_REPLAY_SMALL_TILE=1 extends that cap to every fused
-    # replay, doubling the program count at the price of doubled K-side loads.
     is_a5 = is_950()
     block_v = min(triton.next_power_of_2(value_dim), RECOVERSSM_VALUE_TILE)
     has_replay = replay_commit_lens is not None
-    caps_large_tile = has_replay and (replay_align or _RECOVERSSM_REPLAY_SMALL_TILE)
+    caps_large_tile = has_replay and replay_align
     if (
         is_a5
         and not caps_large_tile
@@ -1393,35 +1200,6 @@ def kda_recoverssm_verify(
         large_v = min(triton.next_power_of_2(value_dim), RECOVERSSM_VALUE_TILE_LARGE)
         if batch * num_heads * triton.cdiv(value_dim, large_v) >= RECOVERSSM_LARGE_TILE_MIN_PROGRAMS:
             block_v = large_v
-    # The matmul fold needs the fused replay's bfloat16 vector records, the
-    # non-aligned in-place plan, and dot-eligible tiles; the align variant
-    # (no caller today) and ragged small shapes keep the serial replay.
-    matmul_fold = (
-        has_replay
-        and _RECOVERSSM_REPLAY_MATMUL_FOLD
-        and decay_cache is not None
-        and normalized_key_cache is not None
-        and not replay_align
-        and block_k >= 16
-        and block_v >= 16
-    )
-    # The ablation knobs stay off without the matmul fold so the plain verify
-    # keeps its specialization key.
-    dot_ieee = matmul_fold and _RECOVERSSM_REPLAY_MATMUL_DOT_IEEE
-    block_loads = matmul_fold and _RECOVERSSM_REPLAY_MATMUL_BLOCK_LOADS
-    matmul_acc = matmul_fold and _RECOVERSSM_REPLAY_MATMUL_ACC
-    probe_nodot = matmul_fold and _RECOVERSSM_REPLAY_MATMUL_PROBE_NODOT
-    rows_form = matmul_fold and _RECOVERSSM_REPLAY_MATMUL_ROWS
-    if matmul_fold and _RECOVERSSM_REPLAY_MATMUL_SMALL_OUT:
-        # Diagnostic: halve every [BV, BK] buffer the fold keeps alive to test
-        # whether the large tile overflows the 248 KiB A5 UB and spills.
-        block_v = min(block_v, RECOVERSSM_VALUE_TILE)
-    block_t = triton.next_power_of_2(spec_query_len)
-    if rows_form:
-        # No dot to feed: the tile only needs to cover the spec window.
-        block_t = max(2, block_t, _RECOVERSSM_REPLAY_MATMUL_BT)
-    else:
-        block_t = max(16, block_t, _RECOVERSSM_REPLAY_MATMUL_BT)
     grid = (triton.cdiv(value_dim, block_v), num_heads, batch)
     _kda_recoverssm_verify_kernel[grid](
         q,
@@ -1472,25 +1250,13 @@ def kda_recoverssm_verify(
         ALIGN_MODE=replay_align,
         SPEC_QUERY_LEN=spec_query_len,
         # The replay's static expansion is a trade of kernel code footprint and
-        # compile-time resource for a dropped dynamic loop bound. VLLM_ASCEND_
-        # KDA_REPLAY_NO_UNROLL=1 keeps the runtime bound instead.
-        UNROLL_REPLAY=is_a5 and not _RECOVERSSM_REPLAY_NO_UNROLL,
-        MATMUL_FOLD=matmul_fold,
-        BT=block_t,
-        DOT_IEEE=dot_ieee,
-        BLOCK_LOADS=block_loads,
-        ACC=matmul_acc,
-        PROBE_NODOT=probe_nodot,
-        ROWS=rows_form,
+        # compile-time resource for a dropped dynamic loop bound.
+        UNROLL_REPLAY=is_a5,
         STORE_RAW_GATE=store_raw_gate or decay_cache is None or not is_a5,
-        SKIP_STORE=has_replay and _RECOVERSSM_REPLAY_SKIP_STORE,
         decay_cache_ptr=decay_cache,
         normalized_key_cache_ptr=normalized_key_cache,
-        # The tuning knobs apply to the fused-replay specialization only; the
-        # plain verify keeps its tuned defaults so the bench's immediate path
-        # stays the control.
-        num_warps=_RECOVERSSM_REPLAY_NUM_WARPS if has_replay else 4,
-        num_stages=_RECOVERSSM_REPLAY_NUM_STAGES if has_replay else 2,
+        num_warps=4,
+        num_stages=2,
     )
     return out
 

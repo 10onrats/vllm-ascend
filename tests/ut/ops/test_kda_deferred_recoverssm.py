@@ -30,7 +30,6 @@ import torch
 
 pytest.importorskip("torch_npu")
 
-import vllm_ascend.ops.triton.kda.recoverssm as recoverssm_module  # noqa: E402
 from vllm_ascend.ops.triton.kda.recoverssm import (  # noqa: E402
     KDARecoverSSMCommitContext,
     _defer_commit_kernel,
@@ -97,10 +96,8 @@ def _make_layer(
     kg_cache = randn(record_rows_capacity, heads, spec_q, 2 * key_dim)
     kv_cache = [conv_state, checkpoint, correction, kg_cache]
     if decay:
-        # Decay records are exp(gate) in production: strictly positive. The
-        # other records are raw activations and stay randn, but a signed
-        # decay sends the matmul fold's log domain to NaN, so the fixture
-        # draws it from [0.1, 1.0) instead.
+        # Decay records are exp(gate) in production: strictly positive, so the
+        # fixture draws them from [0.1, 1.0). The other records stay randn.
         decay_records = (
             torch.rand(record_rows_capacity, heads, spec_q, key_dim, device=DEVICE, generator=g)
             * 0.9
@@ -472,101 +469,6 @@ def test_fused_verify_matches_flush_then_verify(decay: bool):
     )
 
     print("[PASS] fused verify: matches flush + stock verify")
-
-
-# ---------------------------------------------------------------------------
-# Test 4b2: the matmul fold matches the serial fold
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("rows", [False, True])
-@pytest.mark.parametrize("block_loads", [False, True])
-@pytest.mark.parametrize(
-    "pending_lens",
-    [(SPEC_QUERY_LEN, 1), (1, SPEC_QUERY_LEN), (SPEC_QUERY_LEN - 1, 2)],
-)
-def test_matmul_fold_matches_serial_replay(pending_lens, block_loads, rows):
-    """``VLLM_ASCEND_KDA_REPLAY_MATMUL``'s scan fold must match the serial fold.
-
-    Both runs replay the same records through the same fused verify (in both
-    record load forms, with the correction summed by the dot or by the rows
-    chain); only the fold implementation differs, so any mismatch isolates the
-    matmul rewrite. Uses production-like tile sizes so the ``tl.dot`` path is
-    eligible.
-    """
-    heads, key_dim, value_dim, spec_q = HEADS, 64, 64, SPEC_QUERY_LEN
-    blocks, batch = NUM_BLOCKS, 2
-    state_indices = torch.tensor([1, 2], dtype=torch.int32, device=DEVICE)
-    record_rows = torch.tensor([1, 2], dtype=torch.int32, device=DEVICE)
-    pending = torch.tensor([0, *pending_lens], dtype=torch.int32, device=DEVICE)
-    query_start_loc = torch.tensor([0, spec_q, 2 * spec_q], dtype=torch.int32, device=DEVICE)
-    total_tokens = batch * spec_q
-
-    g = torch.Generator(device=DEVICE).manual_seed(11)
-
-    def randn(*shape, dtype=DTYPE):
-        return torch.randn(*shape, device=DEVICE, generator=g, dtype=dtype)
-
-    q = randn(1, total_tokens, heads, key_dim)
-    k = randn(1, total_tokens, heads, key_dim)
-    v = randn(1, total_tokens, heads, value_dim)
-    raw_g = randn(1, total_tokens, heads, key_dim)
-    raw_beta = randn(1, total_tokens, heads)
-
-    def run():
-        ctx, layers = _make_context(
-            num_layers=1, heads=heads, key_dim=key_dim, value_dim=value_dim,
-            spec_q=spec_q, blocks=blocks, seed=300, decay=True,
-        )
-        layer = layers[0]
-        ctx.compact_conv(state_indices, record_rows, pending)
-        out = kda_recoverssm_verify(
-            q, k, v, raw_g, raw_beta,
-            layer.A_log.reshape(-1),
-            layer.dt_bias,
-            layer.gate_lower_bound,
-            layer.kv_cache[1],
-            layer.kv_cache[2],
-            layer.kv_cache[3],
-            query_start_loc,
-            state_indices,
-            spec_q,
-            record_indices=record_rows,
-            replay_commit_lens=ctx.commit_lens,
-            replay_final_state_indices=ctx.final_state_indices,
-            replay_boundary_state_indices=ctx.boundary_state_indices,
-            replay_boundary_recovery_lens=ctx.boundary_recovery_lens,
-            decay_cache=layer.kv_cache[4],
-            normalized_key_cache=layer.kv_cache[5],
-            store_raw_gate=False,
-        )
-        torch.npu.synchronize()
-        return out.clone(), layer.kv_cache[1].clone()
-
-    out_ref, ckpt_ref = run()
-    saved_fold = recoverssm_module._RECOVERSSM_REPLAY_MATMUL_FOLD
-    saved_loads = recoverssm_module._RECOVERSSM_REPLAY_MATMUL_BLOCK_LOADS
-    saved_rows = recoverssm_module._RECOVERSSM_REPLAY_MATMUL_ROWS
-    recoverssm_module._RECOVERSSM_REPLAY_MATMUL_FOLD = True
-    recoverssm_module._RECOVERSSM_REPLAY_MATMUL_BLOCK_LOADS = block_loads
-    recoverssm_module._RECOVERSSM_REPLAY_MATMUL_ROWS = rows
-    try:
-        out_matmul, ckpt_matmul = run()
-    finally:
-        recoverssm_module._RECOVERSSM_REPLAY_MATMUL_FOLD = saved_fold
-        recoverssm_module._RECOVERSSM_REPLAY_MATMUL_BLOCK_LOADS = saved_loads
-        recoverssm_module._RECOVERSSM_REPLAY_MATMUL_ROWS = saved_rows
-
-    torch.testing.assert_close(
-        out_matmul.double().cpu(), out_ref.double().cpu(), rtol=1e-3, atol=1e-3
-    )
-    torch.testing.assert_close(
-        ckpt_matmul.double().cpu(), ckpt_ref.double().cpu(), rtol=1e-3, atol=1e-3
-    )
-    print(
-        f"[PASS] matmul fold matches serial replay "
-        f"(pending={pending_lens}, block_loads={block_loads}, rows={rows})"
-    )
 
 
 # ---------------------------------------------------------------------------
