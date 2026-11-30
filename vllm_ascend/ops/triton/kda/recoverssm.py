@@ -45,6 +45,11 @@ _RECOVERSSM_REPLAY_SMALL_TILE = os.environ.get("VLLM_ASCEND_KDA_REPLAY_SMALL_TIL
 _RECOVERSSM_REPLAY_NO_UNROLL = os.environ.get("VLLM_ASCEND_KDA_REPLAY_NO_UNROLL", "0") == "1"
 _RECOVERSSM_REPLAY_NUM_WARPS = int(os.environ.get("VLLM_ASCEND_KDA_REPLAY_NUM_WARPS", "4"))
 _RECOVERSSM_REPLAY_NUM_STAGES = int(os.environ.get("VLLM_ASCEND_KDA_REPLAY_NUM_STAGES", "2"))
+# PERSISTENT gives the fused-replay verify the commit kernel's schedule: one
+# program per vector core strided-walks every (value tile, head, request) item,
+# paying the launch prologue once per core instead of once per item. The
+# plain (immediate) verify keeps the stock data-parallel grid either way.
+_RECOVERSSM_REPLAY_PERSISTENT = os.environ.get("VLLM_ASCEND_KDA_REPLAY_PERSISTENT", "0") == "1"
 # MATMUL_FOLD replaces the serial per-token rank-1 replay with one log-domain
 # suffix scan plus a single tl.dot: three 2-D record loads instead of 3*len
 # scattered loads, and the token fma chain moves to the cube units. It needs
@@ -126,7 +131,7 @@ def _kda_gate(
         "HAS_REPLAY": lambda args: args["replay_commit_lens_ptr"] is not None,
     },
 )
-@triton.jit
+@triton.jit(do_not_specialize=["batch"])
 def _kda_recoverssm_verify_kernel(
     q_ptr,
     k_ptr,
@@ -188,16 +193,232 @@ def _kda_recoverssm_verify_kernel(
     decay_cache_ptr=None,
     normalized_key_cache_ptr=None,
     STORE_RAW_GATE: tl.constexpr = True,
+    NUM_HEADS: tl.constexpr,
+    PERSISTENT: tl.constexpr,
+    batch=None,
+):
+    # PERSISTENT runs the fused replay on the commit kernel's schedule: one
+    # program per vector core strided-walks every (value tile, head, request)
+    # item, paying the launch prologue once per core instead of once per item.
+    # The plain verify keeps the stock three-axis data-parallel grid.
+    if PERSISTENT:
+        program = tl.program_id(0)
+        value_tiles = tl.cdiv(V, BV)
+        step = tl.num_programs(0)
+        count = tl.cdiv(batch * NUM_HEADS * value_tiles - program, step)
+        for offset in range(count):
+            pid = program + offset * step
+            pid_v = pid % value_tiles
+            rest = pid // value_tiles
+            pid_h = rest % NUM_HEADS
+            pid_b = rest // NUM_HEADS
+            _verify_item(
+                q_ptr,
+                k_ptr,
+                v_ptr,
+                raw_g_ptr,
+                raw_beta_ptr,
+                A_log_ptr,
+                dt_bias_ptr,
+                state_ptr,
+                correction_cache_ptr,
+                kg_cache_ptr,
+                out_ptr,
+                query_start_loc_ptr,
+                state_indices_ptr,
+                record_indices_ptr,
+                replay_commit_lens_ptr,
+                replay_final_state_indices_ptr,
+                replay_boundary_state_indices_ptr,
+                replay_boundary_recovery_lens_ptr,
+                lower_bound,
+                null_block_id,
+                stride_q_token,
+                stride_k_token,
+                stride_v_token,
+                stride_g_token,
+                stride_beta_token,
+                stride_state_block,
+                stride_state_head,
+                stride_state_v,
+                stride_state_k,
+                stride_correction_block,
+                stride_correction_head,
+                stride_correction_pos,
+                stride_correction_dim,
+                stride_kg_block,
+                stride_kg_head,
+                stride_kg_pos,
+                stride_kg_dim,
+                stride_out_token,
+                stride_query_start_loc,
+                stride_state_indices,
+                K,
+                V,
+                BK,
+                BV,
+                USE_LOWER_BOUND,
+                HAS_RECORD_INDICES,
+                HAS_REPLAY,
+                ALIGN_MODE,
+                SPEC_QUERY_LEN,
+                UNROLL_REPLAY,
+                MATMUL_FOLD,
+                BT,
+                DOT_IEEE,
+                BLOCK_LOADS,
+                ACC,
+                PROBE_NODOT,
+                ROWS,
+                pid_v,
+                pid_h,
+                pid_b,
+                NUM_HEADS,
+                decay_cache_ptr=decay_cache_ptr,
+                normalized_key_cache_ptr=normalized_key_cache_ptr,
+                STORE_RAW_GATE=STORE_RAW_GATE,
+            )
+    else:
+        _verify_item(
+            q_ptr,
+            k_ptr,
+            v_ptr,
+            raw_g_ptr,
+            raw_beta_ptr,
+            A_log_ptr,
+            dt_bias_ptr,
+            state_ptr,
+            correction_cache_ptr,
+            kg_cache_ptr,
+            out_ptr,
+            query_start_loc_ptr,
+            state_indices_ptr,
+            record_indices_ptr,
+            replay_commit_lens_ptr,
+            replay_final_state_indices_ptr,
+            replay_boundary_state_indices_ptr,
+            replay_boundary_recovery_lens_ptr,
+            lower_bound,
+            null_block_id,
+            stride_q_token,
+            stride_k_token,
+            stride_v_token,
+            stride_g_token,
+            stride_beta_token,
+            stride_state_block,
+            stride_state_head,
+            stride_state_v,
+            stride_state_k,
+            stride_correction_block,
+            stride_correction_head,
+            stride_correction_pos,
+            stride_correction_dim,
+            stride_kg_block,
+            stride_kg_head,
+            stride_kg_pos,
+            stride_kg_dim,
+            stride_out_token,
+            stride_query_start_loc,
+            stride_state_indices,
+            K,
+            V,
+            BK,
+            BV,
+            USE_LOWER_BOUND,
+            HAS_RECORD_INDICES,
+            HAS_REPLAY,
+            ALIGN_MODE,
+            SPEC_QUERY_LEN,
+            UNROLL_REPLAY,
+            MATMUL_FOLD,
+            BT,
+            DOT_IEEE,
+            BLOCK_LOADS,
+            ACC,
+            PROBE_NODOT,
+            ROWS,
+            tl.program_id(0),
+            tl.program_id(1),
+            tl.program_id(2),
+            NUM_HEADS,
+            decay_cache_ptr=decay_cache_ptr,
+            normalized_key_cache_ptr=normalized_key_cache_ptr,
+            STORE_RAW_GATE=STORE_RAW_GATE,
+        )
+
+
+@triton.jit
+def _verify_item(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    raw_g_ptr,
+    raw_beta_ptr,
+    A_log_ptr,
+    dt_bias_ptr,
+    state_ptr,
+    correction_cache_ptr,
+    kg_cache_ptr,
+    out_ptr,
+    query_start_loc_ptr,
+    state_indices_ptr,
+    record_indices_ptr,
+    replay_commit_lens_ptr,
+    replay_final_state_indices_ptr,
+    replay_boundary_state_indices_ptr,
+    replay_boundary_recovery_lens_ptr,
+    lower_bound,
+    null_block_id,
+    stride_q_token,
+    stride_k_token,
+    stride_v_token,
+    stride_g_token,
+    stride_beta_token,
+    stride_state_block,
+    stride_state_head,
+    stride_state_v,
+    stride_state_k,
+    stride_correction_block,
+    stride_correction_head,
+    stride_correction_pos,
+    stride_correction_dim,
+    stride_kg_block,
+    stride_kg_head,
+    stride_kg_pos,
+    stride_kg_dim,
+    stride_out_token,
+    stride_query_start_loc,
+    stride_state_indices,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    USE_LOWER_BOUND: tl.constexpr,
+    HAS_RECORD_INDICES: tl.constexpr,
+    HAS_REPLAY: tl.constexpr,
+    ALIGN_MODE: tl.constexpr,
+    SPEC_QUERY_LEN: tl.constexpr,
+    UNROLL_REPLAY: tl.constexpr,
+    MATMUL_FOLD: tl.constexpr,
+    BT: tl.constexpr,
+    DOT_IEEE: tl.constexpr,
+    BLOCK_LOADS: tl.constexpr,
+    ACC: tl.constexpr,
+    PROBE_NODOT: tl.constexpr,
+    ROWS: tl.constexpr,
+    pid_v,
+    pid_h,
+    pid_b,
+    NUM_HEADS: tl.constexpr,
+    decay_cache_ptr=None,
+    normalized_key_cache_ptr=None,
+    STORE_RAW_GATE: tl.constexpr = True,
 ):
     # Advance a register-held checkpoint and record each token's compact
     # correction/key/gate; persistent checkpoint pages remain read-only.
     # In deferred RecoverSSM, records are indexed by record slot (from
     # record_indices) rather than by batch position, so a request's records
     # survive batch-order changes between steps.
-    pid_v = tl.program_id(0)
-    pid_b = tl.program_id(2)
-    pid_h = tl.program_id(1)
-
     bos = tl.load(query_start_loc_ptr + pid_b * stride_query_start_loc).to(tl.int64)
     eos = tl.load(query_start_loc_ptr + (pid_b + 1) * stride_query_start_loc).to(tl.int64)
     query_len = eos - bos
@@ -294,11 +515,11 @@ def _kda_recoverssm_verify_kernel(
                 replay_normalized_key_ptr = None
                 if decay_cache_ptr is not None:
                     replay_decay_ptr = decay_cache_ptr + (
-                        (record_row * tl.num_programs(1) + pid_h) * SPEC_QUERY_LEN * K
+                        (record_row * NUM_HEADS + pid_h) * SPEC_QUERY_LEN * K
                     )
                 if normalized_key_cache_ptr is not None:
                     replay_normalized_key_ptr = normalized_key_cache_ptr + (
-                        (record_row * tl.num_programs(1) + pid_h) * SPEC_QUERY_LEN * K
+                        (record_row * NUM_HEADS + pid_h) * SPEC_QUERY_LEN * K
                     )
                 final_decay = tl.full([BK], 1.0, tl.float32)
                 final_correction = tl.zeros([BV, BK], tl.float32)
@@ -579,7 +800,7 @@ def _kda_recoverssm_verify_kernel(
         if pid_v == 0:
             if decay_cache_ptr is not None:
                 record = (
-                    record_row * tl.num_programs(1) + pid_h
+                    record_row * NUM_HEADS + pid_h
                 ) * SPEC_QUERY_LEN + token_offset
                 tl.store(decay_cache_ptr + record * K + offs_k, decay, mask=mask_k)
                 if normalized_key_cache_ptr is not None:
@@ -662,7 +883,7 @@ def _kda_recoverssm_verify_kernel(
         if pid_v == 0:
             if decay_cache_ptr is not None:
                 record = (
-                    record_row * tl.num_programs(1) + pid_h
+                    record_row * NUM_HEADS + pid_h
                 ) * SPEC_QUERY_LEN + token_offset
                 tl.store(decay_cache_ptr + record * K + offs_k, decay, mask=mask_k)
                 if normalized_key_cache_ptr is not None:
@@ -1416,7 +1637,18 @@ def kda_recoverssm_verify(
         block_t = max(2, block_t, _RECOVERSSM_REPLAY_MATMUL_BT)
     else:
         block_t = max(16, block_t, _RECOVERSSM_REPLAY_MATMUL_BT)
-    grid = (triton.cdiv(value_dim, block_v), num_heads, batch)
+    persistent = is_a5 and _RECOVERSSM_REPLAY_PERSISTENT and has_replay
+    if persistent:
+        # The fused replay pays one launch prologue per vector core instead
+        # of one per item; single-buffered staging keeps the A5 UB budget,
+        # like the commit kernel's persistent launch.
+        grid = (get_vectorcore_num(),)
+        persistent_options = {"batch": batch}
+        launch_num_stages = 1
+    else:
+        grid = (triton.cdiv(value_dim, block_v), num_heads, batch)
+        persistent_options = {}
+        launch_num_stages = _RECOVERSSM_REPLAY_NUM_STAGES if has_replay else 2
     _kda_recoverssm_verify_kernel[grid](
         q,
         k,
@@ -1483,7 +1715,10 @@ def kda_recoverssm_verify(
         # plain verify keeps its tuned defaults so the bench's immediate path
         # stays the control.
         num_warps=_RECOVERSSM_REPLAY_NUM_WARPS if has_replay else 4,
-        num_stages=_RECOVERSSM_REPLAY_NUM_STAGES if has_replay else 2,
+        num_stages=launch_num_stages,
+        NUM_HEADS=num_heads,
+        PERSISTENT=persistent,
+        **persistent_options,
     )
     return out
 
