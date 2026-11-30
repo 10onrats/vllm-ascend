@@ -352,6 +352,10 @@ def build_case(
         # launch and need a spare state slot for the new page.
         if crossings > 2:
             raise ValueError("at most two crossings fit the spare state slots")
+        if crossings > batch:
+            raise ValueError(
+                f"crossings ({crossings}) cannot exceed the batch rows ({batch})"
+            )
         block_table = torch.empty((batch, 2), dtype=torch.int32, device=device)
         block_table[:, 0] = indices
         block_table[:, 1] = indices
