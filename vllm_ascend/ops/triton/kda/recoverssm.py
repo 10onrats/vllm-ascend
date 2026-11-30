@@ -1699,8 +1699,11 @@ def kda_recoverssm_verify(
         SPEC_QUERY_LEN=spec_query_len,
         # The replay's static expansion is a trade of kernel code footprint and
         # compile-time resource for a dropped dynamic loop bound. VLLM_ASCEND_
-        # KDA_REPLAY_NO_UNROLL=1 keeps the runtime bound instead.
-        UNROLL_REPLAY=is_a5 and not _RECOVERSSM_REPLAY_NO_UNROLL,
+        # KDA_REPLAY_NO_UNROLL=1 keeps the runtime bound instead, as does the
+        # persistent launch: the statically unrolled replay is too large for
+        # the compiler to inline, which leaves an unsupported cross-function
+        # pointer materialization in the MLIR pipeline.
+        UNROLL_REPLAY=is_a5 and not persistent and not _RECOVERSSM_REPLAY_NO_UNROLL,
         MATMUL_FOLD=matmul_fold,
         BT=block_t,
         DOT_IEEE=dot_ieee,
