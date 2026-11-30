@@ -190,11 +190,11 @@ def _kda_recoverssm_verify_kernel(
     ACC: tl.constexpr,
     PROBE_NODOT: tl.constexpr,
     ROWS: tl.constexpr,
+    NUM_HEADS: tl.constexpr,
+    PERSISTENT: tl.constexpr,
     decay_cache_ptr=None,
     normalized_key_cache_ptr=None,
     STORE_RAW_GATE: tl.constexpr = True,
-    NUM_HEADS: tl.constexpr,
-    PERSISTENT: tl.constexpr,
     batch=None,
 ):
     # PERSISTENT runs the fused replay on the commit kernel's schedule: one
