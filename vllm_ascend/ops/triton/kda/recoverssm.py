@@ -276,6 +276,12 @@ def _kda_recoverssm_verify_kernel(
     # 248 KiB A5 budget.
     if HAS_REPLAY:
         commit_len = tl.load(replay_commit_lens_ptr + pid_b)
+        # The folded checkpoint is carried past the verify loop so its store is
+        # issued last and can overlap the loop's compute (SKIP_STORE still drops
+        # it entirely for the store-cost probe). The null sentinel skips the
+        # deferred store when there is no fold.
+        commit_store_idx = null_block_id
+        commit_state = state
         if commit_len > 0:
             final_state_idx = tl.load(replay_final_state_indices_ptr + pid_b).to(tl.int64)
             boundary_state_idx = tl.load(replay_boundary_state_indices_ptr + pid_b).to(tl.int64)
@@ -505,15 +511,8 @@ def _kda_recoverssm_verify_kernel(
                     state = final_correction
                 else:
                     state = initial_state * final_decay[None, :] + final_correction
-                final_ptrs = (
-                    state_ptr
-                    + final_state_idx * stride_state_block
-                    + pid_h * stride_state_head
-                    + offs_v[:, None] * stride_state_v
-                    + offs_k[None, :] * stride_state_k
-                )
-                if not SKIP_STORE:
-                    tl.store(final_ptrs, state, mask=mask_state)
+                commit_store_idx = final_state_idx
+                commit_state = state
                 if ALIGN_MODE:
                     # Only crossing requests have a boundary page; skip the
                     # dead materialization and store for the rest.
@@ -694,6 +693,20 @@ def _kda_recoverssm_verify_kernel(
                     raw_g,
                     mask=mask_k,
                 )
+
+    # The deferred folded checkpoint is stored last so its 48 MB write is
+    # issued after the verify loop and can drain underneath the next kernel.
+    if HAS_REPLAY:
+        if commit_store_idx > null_block_id:
+            commit_ptrs = (
+                state_ptr
+                + commit_store_idx * stride_state_block
+                + pid_h * stride_state_head
+                + offs_v[:, None] * stride_state_v
+                + offs_k[None, :] * stride_state_k
+            )
+            if not SKIP_STORE:
+                tl.store(commit_ptrs, commit_state, mask=mask_state)
 
 
 @triton.heuristics(
