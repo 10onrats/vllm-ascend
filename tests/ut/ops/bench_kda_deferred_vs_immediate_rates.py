@@ -43,12 +43,14 @@ from this checkout's operators instead of two checkouts:
   serving runs it, instead of the verify-plus-commit protocol above:
   the immediate step is verify, then the commit's plan kernel, conv
   compaction, main fold and aligned boundary launch; the deferred step
-  is the replay plan and conv compaction, then the fused verify, then
-  the defer kernel - the plan is rebuilt from the pending counts every
-  execution, the way the engine rebuilds it every step. Implies
-  ``--aligned``. Serving additionally runs a page-advance postprocess
-  (~2 us, path ownership unconfirmed) and spec-decode bookkeeping both
-  paths pay; those stay outside the table.
+  is the replay plan and conv compaction (at the first KDA layer), the
+  fused verify, then the commit's plan kernel and the defer kernel (the
+  commit entry fires its plan before the pending branch) - the replay
+  plan is rebuilt from the pending counts every execution, the way the
+  engine rebuilds it every step. Implies ``--aligned``. Serving
+  additionally runs a page-advance postprocess (~2 us, path ownership
+  unconfirmed) and spec-decode bookkeeping both paths pay; those stay
+  outside the table.
 * ``rate r``: the batch's mean acceptance rate is r, stepping 0.2 from 0.2
   to 1.0 (the accepted tokens are spread across requests as evenly as
   possible, consecutive rows differing by one). K=V=128 throughout.
@@ -472,12 +474,18 @@ def _step_kernels(
 
     The protocol runs verify plus the commit/defer kernel(s) only; the full
     step runs each path's serving sequence: the deferred step plans and
-    compacts before the fused verify consumes the plan, while the immediate
-    step commits after the verify (plan kernel, conv compaction, main fold,
+    compacts before the fused verify consumes the plan, then pays the
+    commit's plan kernel ahead of the defer kernel (the commit entry
+    fires it before the pending branch), while the immediate step
+    commits after the verify (plan kernel, conv compaction, main fold,
     and the aligned boundary launch).
     """
     if full_step and label == "deferred":
-        return [PLAN_FLUSH_MARK, CONV_MARK] + [VERIFY_MARK] * num_layers + [DEFER_MARK]
+        return (
+            [PLAN_FLUSH_MARK, CONV_MARK]
+            + [VERIFY_MARK] * num_layers
+            + [PLAN_COMMIT_MARK, DEFER_MARK]
+        )
     marks = [VERIFY_MARK] * num_layers
     if full_step:
         marks += [PLAN_COMMIT_MARK, CONV_MARK]
@@ -664,9 +672,9 @@ def main() -> None:
     if args.full_step:
         print("full step: plan + conv compaction + verify + commit kernels")
         print(
-            "immediate: plan + conv + verify + aligned commits (main +"
-            f" boundary); deferred: replay plan + conv + fused verify + defer,"
-            f" {args.crossings} crossing rows"
+            "immediate: verify + commit plan + conv + aligned commits (main"
+            " + boundary); deferred: replay plan + conv + fused verify +"
+            f" commit plan + defer, {args.crossings} crossing rows"
         )
     elif args.aligned:
         print(
@@ -707,12 +715,15 @@ def main() -> None:
         print("|---|---|" + "---:|" * 10)
         for label, pattern, imm, deferred, reduction in rows:
             imm_parts, deferred_parts = imm[3], deferred[3]
+            imm_prep = imm_parts[0] + imm_parts[1]
+            imm_commit = imm_parts[2] + imm_parts[3]
+            deferred_prep = (
+                deferred_parts[0] + deferred_parts[1] + deferred_parts[2]
+            )
             print(
                 f"| {label} | {pattern} | {imm[0]:.2f} | {deferred[0]:.2f}"
-                f" | {imm_parts[0] + imm_parts[1]:.2f}"
-                f" | {imm_parts[2] + imm_parts[3]:.2f} | {imm_parts[3]:.2f}"
-                f" | {deferred_parts[0] + deferred_parts[1]:.2f}"
-                f" | {deferred_parts[2]:.2f}"
+                f" | {imm_prep:.2f} | {imm_commit:.2f} | {imm_parts[3]:.2f}"
+                f" | {deferred_prep:.2f} | {deferred_parts[3]:.2f}"
                 f" | {imm[2]:.2f} | {deferred[2]:.2f} | {reduction:.2f}% |"
             )
         return
