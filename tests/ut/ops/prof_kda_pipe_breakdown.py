@@ -371,7 +371,19 @@ def profile_case(args: argparse.Namespace, shape: tuple, pattern: str, label: st
     return summary, pipes
 
 
-def _print_block(label: str, summary: dict, pipes: tuple) -> None:
+def _step_total(summary: dict, num_layers: int) -> float | None:
+    """Per-step wall total: L verify kernels plus the one commit, if any."""
+    verify = summary.get(PIPE_MARKS[0])
+    if verify is None:
+        return None
+    total = verify["duration_us"] * num_layers
+    commit = summary.get(PIPE_MARKS[1])
+    if commit is not None:
+        total += commit["duration_us"]
+    return total
+
+
+def _print_block(label: str, summary: dict, pipes: tuple, num_layers: int) -> None:
     print(f"-- {label} --")
     header = f"  {'kernel':<18} {'n':>4} {'us/inst':>11}"
     for pipe in pipes:
@@ -386,9 +398,22 @@ def _print_block(label: str, summary: dict, pipes: tuple) -> None:
         for pipe in pipes:
             row += f" {stats['pipe_us'][pipe]:>9.2f} {stats['pipe_pct'][pipe]:>7.1f}"
         print(row)
+    total = _step_total(summary, num_layers)
+    if total is not None:
+        verify = summary[PIPE_MARKS[0]]
+        line = (
+            f"  step total: verify {num_layers} x {verify['duration_us']:.2f}"
+            f" = {verify['duration_us'] * num_layers:.1f} us"
+        )
+        commit = summary.get(PIPE_MARKS[1])
+        if commit is not None:
+            line += f" + commit {commit['duration_us']:.1f} = {total:.1f} us"
+        else:
+            line += f" + commit 0 = {total:.1f} us"
+        print(f"{line}  ({total / num_layers:.1f} us/layer)")
 
 
-def _print_delta(immediate: dict, deferred: dict, pipes: tuple) -> None:
+def _print_delta(immediate: dict, deferred: dict, pipes: tuple, num_layers: int) -> None:
     verify = PIPE_MARKS[0]
     base, fused = immediate.get(verify), deferred.get(verify)
     if base is None or fused is None:
@@ -403,6 +428,14 @@ def _print_delta(immediate: dict, deferred: dict, pipes: tuple) -> None:
                 f" ({pipe_delta / delta * 100:+.0f}%)"
             )
     print(line)
+    base_total = _step_total(immediate, num_layers)
+    fused_total = _step_total(deferred, num_layers)
+    if base_total is not None and fused_total is not None:
+        gap = fused_total - base_total
+        print(
+            f"  step total delta (deferred - immediate): {gap:+.1f} us/step"
+            f" ({gap / base_total * 100:+.1f}%)"
+        )
 
 
 def parse_args() -> argparse.Namespace:
@@ -503,9 +536,11 @@ def main() -> None:
             pipes = tuple(pipe for pipe in PIPES if pipe in found)
             print(f"pipe columns: {', '.join(pipe.upper() for pipe in pipes) or 'none'}")
             for path_label in labels:
-                _print_block(path_label, results[path_label][0], pipes)
+                _print_block(path_label, results[path_label][0], pipes, shape[1])
             if "immediate" in results and "deferred" in results:
-                _print_delta(results["immediate"][0], results["deferred"][0], pipes)
+                _print_delta(
+                    results["immediate"][0], results["deferred"][0], pipes, shape[1]
+                )
 
 
 if __name__ == "__main__":
