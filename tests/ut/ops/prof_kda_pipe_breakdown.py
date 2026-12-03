@@ -51,7 +51,22 @@ import vllm_ascend.ops.triton.kda.recoverssm as recoverssm_module
 # Kernel-name fragments the table reports; also the row filter.
 PIPE_MARKS = ("recoverssm_verify", "commit_kda_state")
 # Pipes in column order; each gets a time column and a share column.
-PIPES = ("mte2", "mte3", "vector", "cube")
+PIPES = ("mte2", "mte3", "vector", "cube", "scalar")
+_TRACED_KINDS: set = set()
+
+
+def _file_kind(path: str) -> str:
+    base = os.path.basename(path)
+    return "op_summary" if base.startswith("op_summary") else "kernel_details"
+
+
+def _trace_picked(path: str, picked: dict) -> None:
+    """Print the parser's current pipe-column choices, once per file kind."""
+    kind = _file_kind(path) + ":picked"
+    if kind in _TRACED_KINDS:
+        return
+    _TRACED_KINDS.add(kind)
+    print(f"  [trace] {_file_kind(path)} picked: {picked}")
 
 
 def _pipe_profiler_options() -> dict:
@@ -112,9 +127,12 @@ def _read_pipe_rows(path: str) -> tuple[list, tuple, bool]:
     time column beside a ratio column, an AI-cube column beside a
     vector-core one - and CANN populates only the ones the op actually
     used, so the candidate with live values wins over any naming
-    preference. Ratios arrive as percents (0-100) or fractions (0-1);
-    the scale shows in any value past 1.5, which a fraction cannot
-    reach.
+    preference, with ratios preferred over times because a time column
+    can measure core occupancy rather than pipe busy time. The column's
+    name fixes its semantics: a time column holds the pipe's busy
+    microseconds (carried as a fraction of the row's duration), a ratio
+    column holds utilization, percent or fraction, told apart by any
+    value past 1.5.
     """
     with open(path, newline="", encoding="utf-8") as handle:
         records = list(csv.reader(handle))
@@ -143,11 +161,16 @@ def _read_pipe_rows(path: str) -> tuple[list, tuple, bool]:
     ]
     if not marked:
         return [], (), False
+    # aiv_time is the whole vector core's occupancy - it tracks the op
+    # duration exactly, even for a near-idle kernel - while aiv_vec is
+    # the compute pipe this table wants; the bare "aiv" alias would
+    # match the occupancy column, so it stays out of the vector search.
     aliases = {
         "mte2": ("mte2",),
         "mte3": ("mte3",),
-        "vector": ("vector", "vec", "aiv"),
+        "vector": ("aiv_vec", "vector", "vec"),
         "cube": ("cube",),
+        "scalar": ("scalar",),
     }
     pipe_cols = {}
     for pipe, names in aliases.items():
@@ -160,21 +183,31 @@ def _read_pipe_rows(path: str) -> tuple[list, tuple, bool]:
             continue
         live = [col for col in candidates if _populated_cells(marked, col) > 0]
         pool = live or candidates
-        preferred = next((col for col in pool if "time" in lower[col]), None)
+        # Prefer the ratio column: it is the utilization msprof reports,
+        # while a time column can measure core occupancy instead of the
+        # pipe's busy time - the on-device "Vector" time column tracked
+        # the op duration exactly, even for a near-idle kernel.
+        preferred = next(
+            (
+                col
+                for col in pool
+                if "ratio" in lower[col] or "utilization" in lower[col]
+            ),
+            None,
+        )
         if preferred is None:
-            preferred = next(
-                (
-                    col
-                    for col in pool
-                    if "ratio" in lower[col] or "utilization" in lower[col]
-                ),
-                pool[0],
-            )
+            preferred = next((col for col in pool if "time" in lower[col]), pool[0])
         pipe_cols[pipe] = preferred
     if not pipe_cols:
         return [], (), False
-    scales = {pipe: 1.0 for pipe in pipe_cols}
+    is_time = {
+        pipe: "time" in lower[col] or "duration" in lower[col]
+        for pipe, col in pipe_cols.items()
+    }
+    scales = {pipe: 1.0 for pipe in pipe_cols if not is_time[pipe]}
     for pipe, col in pipe_cols.items():
+        if is_time[pipe]:
+            continue
         for record in marked:
             if len(record) <= col:
                 continue
@@ -199,12 +232,22 @@ def _read_pipe_rows(path: str) -> tuple[list, tuple, bool]:
         pipes = {}
         for pipe, col in pipe_cols.items():
             try:
-                pipes[pipe] = float(record[col]) * scales[pipe]
+                value = float(record[col])
             except (ValueError, IndexError):
                 pipes[pipe] = 0.0
+                continue
+            # A time column already holds the pipe's busy microseconds
+            # (the on-device op summary writes "Vector Time" values that
+            # match the op duration, which no ratio can); carry the busy
+            # fraction so the aggregation scales it per row.
+            if is_time[pipe]:
+                pipes[pipe] = value / duration if duration > 0 else 0.0
+            else:
+                pipes[pipe] = value * scales.get(pipe, 1.0)
         rows.append((mark, duration, pipes))
     found = tuple(pipe for pipe in PIPES if pipe in pipe_cols)
     live = any(any(value != 0.0 for value in ratios.values()) for _, _, ratios in rows)
+    _trace_picked(path, {pipe: records[0][col].strip() for pipe, col in pipe_cols.items()})
     return rows, found, live
 
 
@@ -379,7 +422,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--executions",
         type=int,
-        default=3,
+        default=1,
         help="profiled executions per path; each is L verify calls plus one commit",
     )
     parser.add_argument(
