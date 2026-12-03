@@ -40,6 +40,7 @@ from torch_npu.profiler import ProfilerActivity, profile, tensorboard_trace_hand
 from bench_kda_fused_replay_vs_immediate import (
     PLAN_KERNELS,
     RATE_PATTERN,
+    SERVING_PAGE_STRIDE,
     SHAPES,
     TRACE_ROOT,
     build_case,
@@ -431,6 +432,27 @@ def parse_args() -> argparse.Namespace:
         default=1.0,
         help="seconds of warmup per case to settle the frequency governor",
     )
+    parser.add_argument(
+        "--batch",
+        type=int,
+        help="custom case: batch size; any of these four overrides the preset shapes",
+    )
+    parser.add_argument(
+        "--layers",
+        type=int,
+        help="custom case: number of layers (unset fields default to 12/11/64/6)",
+    )
+    parser.add_argument(
+        "--heads",
+        type=int,
+        help="custom case: heads per layer (K=V stays 128; H not in {32, 64} gets"
+        " contiguous pages - no recorded serving stride)",
+    )
+    parser.add_argument(
+        "--mtp",
+        type=int,
+        help="custom case: spec query len (target + draft steps)",
+    )
     return parser.parse_args()
 
 
@@ -447,7 +469,27 @@ def main() -> None:
         f"{args.executions} executions per path, {args.settle:.1f}s settle"
         f" (traces in {TRACE_ROOT}/)"
     )
-    for shape in SHAPES:
+    if any(
+        value is not None for value in (args.batch, args.layers, args.heads, args.mtp)
+    ):
+        shapes = [
+            (
+                args.batch or 12,
+                args.layers or 11,
+                args.heads or 64,
+                128,
+                128,
+                args.mtp or 6,
+            )
+        ]
+        if shapes[0][2] not in SERVING_PAGE_STRIDE:
+            print(
+                f"note: no recorded serving page stride for H={shapes[0][2]};"
+                " pages are allocated contiguous"
+            )
+    else:
+        shapes = SHAPES
+    for shape in shapes:
         for rate in rates:
             pattern = RATE_PATTERN.format(rate=rate)
             label = f"{shape_label(shape)} {pattern}"
