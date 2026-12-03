@@ -111,8 +111,10 @@ def _profiler_options() -> dict:
 
 # The acceptance sweep: the batch's mean acceptance rate, stepping 0.2 (the
 # axis production actually moves on; the bimodal zero/full splits it never
-# produces are gone).
-RATE_LEVELS = (0.2, 0.4, 0.6, 0.8, 1.0)
+# produces are gone). The 0.0 row never executes the fold (all lens zero)
+# but compiles it in, so it separates the fold's compile-time cost (UB
+# pressure, spills) from its execution cost.
+RATE_LEVELS = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
 RATE_PATTERN = "rate {rate:.1f}"
 
 
