@@ -102,7 +102,7 @@ def _profiler_options() -> dict:
         return {
             "experimental_config": _ExperimentalConfig(
                 profiler_level=ProfilerLevel.Level0,
-                aic_metrics=AiCoreMetrics.AiCoreNone,
+                aic_metrics=AiCMetrics.AiCoreNone,
             )
         }
     except (ImportError, AttributeError, TypeError, ValueError):
