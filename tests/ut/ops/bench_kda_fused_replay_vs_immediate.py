@@ -226,17 +226,30 @@ def build_case(shape: tuple, pattern: str, label: str) -> Case:
             torch.float32,
             (page_stride, spec_query_len * value_dim, value_dim, 1),
         )
+        correction.copy_(
+            torch.randn(correction.shape, dtype=torch.float32, device=device) * 0.05
+        )
         kg = allocate(
             (slots, heads, spec_query_len, 2 * key_dim),
             dtype,
             (wide_stride, spec_query_len * 2 * key_dim, 2 * key_dim, 1),
         )
+        # key_gate feeds the commit's decay recomputation; small values keep
+        # the recomputed gates in a sane range.
+        kg.copy_(torch.randn(kg.shape, dtype=dtype, device=device) * 0.1)
         # A5 vector records the fused replay and the commit consume instead of
         # recomputing the per-token gate; contiguous bfloat16, no page stride.
         decay = torch.empty(
             (slots, heads, spec_query_len, key_dim), dtype=torch.bfloat16, device=device
         )
+        # Gates live in (0, 1) so repeated warmup folds shrink the state
+        # instead of compounding garbage (torch.empty pages are not zero) into
+        # inf - a custom shape once hit non-finite outputs on dirty pages.
+        decay.copy_(torch.rand(decay.shape, dtype=dtype, device=device))
         normalized_key = torch.empty_like(decay)
+        normalized_key.copy_(
+            torch.randn(normalized_key.shape, dtype=dtype, device=device) * 0.05
+        )
         conv = allocate(
             (slots, 3 * heads * key_dim, spec_query_len + 2),
             dtype,
