@@ -50,11 +50,13 @@ over its ``--ranges`` spec around the ``--scan-shape B,L,H,K,V,Q``
 baseline, one curve per ``--scan-rate`` (per ``--rate-batches`` on the
 rate axis). Points land in ``kda_scan.csv`` and, when matplotlib is
 available, two figures: ``kda_scan.png`` (one subplot per axis, the total
-step-time reduction on the y axis) and ``kda_scan_work.png`` (every point
-against ``B*L*H*Q``, one color per rate and one marker per swept axis, a
-collapse test for that composite work variable); the summary reports each
-curve's break-even (where the deferred side stops losing) and the best
-point.
+step-time reduction on the y axis) and ``kda_scan_work.png`` (three
+composite panels, one color per rate and one marker per swept axis:
+``B*L*H`` - the same-sign grid depth, whose batch/heads/layers collapse
+validates it; ``Q`` alone - the inverse per-token fold-efficiency law;
+and ``B*L*H/Q`` - the division that flips Q's sign, a free scaling law
+if it collapses); the summary reports each curve's break-even (where the
+deferred side stops losing) and the best point.
 
 Run under ``ASCEND_RT_VISIBLE_DEVICES`` to pick the card (device npu:0).
 """
@@ -667,6 +669,7 @@ class ScanPoint:
     curve: str
     rate: float
     work: int
+    q: int
     imm: tuple
     deferred: tuple
     reduction: float
@@ -699,7 +702,8 @@ def _write_csv(points: list[ScanPoint], path: str) -> None:
                 "x",
                 "curve",
                 "rate",
-                "work_blhq",
+                "work_blh",
+                "q",
                 "imm_verify_layer_us",
                 "deferred_verify_layer_us",
                 "imm_commit_us",
@@ -717,6 +721,7 @@ def _write_csv(points: list[ScanPoint], path: str) -> None:
                     point.curve,
                     point.rate,
                     point.work,
+                    point.q,
                     f"{point.imm[0]:.3f}",
                     f"{point.deferred[0]:.3f}",
                     f"{point.imm[1]:.3f}",
@@ -772,10 +777,16 @@ def _plot_scan(points: list[ScanPoint], axes: list, fixed: str, path: str) -> No
 
 
 def _plot_work(points: list[ScanPoint], path: str) -> None:
-    """Every scan point against B*L*H*Q, one color per rate, one marker per
-    swept axis - the collapse of the batch/heads/layers points onto shared
-    curves validates the composite work variable; drifting q points mark
-    Q's independent effect."""
+    """The composite-axis candidates, one panel each.
+
+    ``B*L*H`` (grid depth): the same-sign factors multiplied - the
+    batch/heads/layers points collapsing onto shared curves validates it.
+    ``Q`` swept alone: the inverse law of the fused fold's per-token
+    efficiency. ``B*L*H/Q``: the division that flips Q's sign, so every
+    factor moves the axis monotonically - a collapse here would be a free
+    scaling law; two families means the amortization and efficiency laws
+    keep different shapes. One color per rate, one marker per swept
+    axis."""
     try:
         import matplotlib
 
@@ -785,32 +796,72 @@ def _plot_work(points: list[ScanPoint], path: str) -> None:
     except ImportError:
         print(f"matplotlib unavailable; every point is in {SCAN_CSV}")
         return
-    figure, plot = plt.subplots(figsize=(7.5, 5.0))
+    figure, plots = plt.subplots(1, 3, figsize=(16.5, 5.0))
     rates = sorted({round(point.rate, 2) for point in points})
     colors = dict(zip(rates, plt.cm.tab10.colors))
-    for axis in AXIS_MARK:
-        axes_points = [point for point in points if point.axis == axis]
+
+    def scatter_points(plot, selection, x_of):
+        for axis in AXIS_MARK:
+            for rate in rates:
+                serie = [
+                    point
+                    for point in selection
+                    if point.axis == axis and round(point.rate, 2) == rate
+                ]
+                if not serie:
+                    continue
+                plot.scatter(
+                    [x_of(point) for point in serie],
+                    [point.reduction for point in serie],
+                    marker=AXIS_MARK[axis],
+                    color=colors[rate],
+                )
+
+    grid_points = [point for point in points if point.axis != "q"]
+    scatter_points(plots[0], grid_points, lambda point: point.work)
+    plots[0].set_xlabel("B*L*H (grid depth)")
+    plots[0].set_title("same-sign composite")
+
+    q_points = [point for point in points if point.axis == "q"]
+    if q_points:
         for rate in rates:
-            serie = [
-                point for point in axes_points if round(point.rate, 2) == rate
-            ]
+            serie = sorted(
+                (point for point in q_points if round(point.rate, 2) == rate),
+                key=lambda point: point.x,
+            )
             if not serie:
                 continue
-            plot.scatter(
-                [point.work for point in serie],
+            plots[1].plot(
+                [point.x for point in serie],
                 [point.reduction for point in serie],
-                marker=AXIS_MARK[axis],
+                marker="o",
                 color=colors[rate],
+                label=f"rate {rate:g}",
             )
-    plot.axhline(0.0, color="gray", linewidth=0.8, linestyle="--")
-    plot.set_xscale("log")
-    plot.set_xlabel("B*L*H*Q (grid depth x spec window)")
-    plot.set_ylabel("total step-time reduction (%)")
-    plot.set_title("all axes vs first-order work per step")
-    plot.grid(alpha=0.3)
+        plots[1].set_xlabel(AXIS_LABEL["q"])
+        plots[1].set_title("Q inverse law")
+        plots[1].legend(title="acceptance")
+    else:
+        plots[1].axis("off")
+
+    scatter_points(plots[2], points, lambda point: point.work / point.q)
+    plots[2].set_xlabel("B*L*H/Q (aspect ratio)")
+    plots[2].set_title("division hypothesis")
+
+    for plot in (plots[0], plots[2]):
+        plot.set_xscale("log")
+    for plot in plots:
+        plot.axhline(0.0, color="gray", linewidth=0.8, linestyle="--")
+        plot.set_ylabel("total step-time reduction (%)")
+        plot.grid(alpha=0.3)
     rate_handles = [
         Line2D(
-            [], [], color=colors[rate], marker="o", linestyle="", label=f"rate {rate:g}"
+            [],
+            [],
+            color=colors[rate],
+            marker="o",
+            linestyle="",
+            label=f"rate {rate:g}",
         )
         for rate in rates
     ]
@@ -825,9 +876,11 @@ def _plot_work(points: list[ScanPoint], path: str) -> None:
         )
         for axis in {point.axis for point in points}
     ]
-    swept_legend = plot.legend(handles=axis_handles, title="swept axis", loc="lower left")
-    plot.add_artist(swept_legend)
-    plot.legend(handles=rate_handles, title="acceptance", loc="best")
+    swept_legend = plots[0].legend(
+        handles=axis_handles, title="swept axis", loc="lower left"
+    )
+    plots[0].add_artist(swept_legend)
+    plots[0].legend(handles=rate_handles, title="acceptance", loc="best")
     figure.tight_layout()
     figure.savefig(path, dpi=150)
     plt.close(figure)
@@ -876,7 +929,8 @@ def _run_scan(args: argparse.Namespace) -> None:
                         value,
                         label,
                         rate,
-                        swept[0] * swept[1] * swept[2] * swept[5],
+                        swept[0] * swept[1] * swept[2],
+                        swept[5],
                         imm,
                         deferred,
                         reduction,
