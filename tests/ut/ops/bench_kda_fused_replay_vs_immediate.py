@@ -593,7 +593,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--ranges",
         type=str,
-        help='comma-separated per-axis overrides "axis=FROM:TO:STEP"',
+        help='per-axis override: "axis=FROM:TO:STEP" or "axis=V1,V2,..."',
     )
     return parser.parse_args()
 
@@ -667,6 +667,8 @@ Q_GRID_PNG = "kda_q_grid.png"
 
 
 def _range_values(spec: str, as_float: bool) -> list:
+    if "," in spec:
+        return [float(part) if as_float else int(part) for part in spec.split(",")]
     lo, hi, step = spec.split(":")
     if as_float:
         lo, hi, step = float(lo), float(hi), float(step)
