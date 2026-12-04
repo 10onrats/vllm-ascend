@@ -59,9 +59,10 @@ if it collapses); the summary reports each curve's break-even (where the
 deferred side stops losing) and the best point.
 
 ``--grid Q1,Q2,...`` stratifies instead of sweeping: one facet per Q
-value, each facet a batch sweep against ``B*L*H`` with one curve per
-``--scan-rate``, plus the break-even batch per (Q, rate) - how the
-threshold moves with the MTP window.
+value, each facet a batch sweep over ``B`` (``L`` and ``H`` fixed, noted
+in the panel titles) with one curve per ``--scan-rate``, plus the
+break-even batch per (Q, rate) - how the threshold moves with the MTP
+window.
 
 Run under ``ASCEND_RT_VISIBLE_DEVICES`` to pick the card (device npu:0).
 """
@@ -564,7 +565,7 @@ def parse_args() -> argparse.Namespace:
         "--grid",
         type=str,
         help='comma-separated Q values (e.g. "4,6,8"): one facet per Q,'
-        " x=B*L*H via a batch sweep, one curve per --scan-rate",
+        " x=batch (L and H fixed from --scan-shape), one curve per --scan-rate",
     )
     parser.add_argument(
         "--axes",
@@ -997,10 +998,12 @@ def _run_scan(args: argparse.Namespace) -> None:
 
 
 def _run_q_grid(args: argparse.Namespace) -> None:
-    """One facet per Q: a batch sweep against B*L*H, one curve per rate."""
+    """One facet per Q: a batch sweep over B (L and H fixed), one curve per
+    rate."""
     shape = [int(part) for part in args.scan_shape.split(",")]
     if len(shape) != 6:
         raise ValueError(f"--scan-shape wants B,L,H,K,V,Q, got {args.scan_shape!r}")
+    fixed = f"L={shape[1]} H={shape[2]}"
     qs = [int(value) for value in args.grid.split(",")]
     rates = [float(rate) for rate in args.scan_rate.split(",")]
     batch_values = _range_values(SCAN_RANGES["batch"], False)
@@ -1037,7 +1040,7 @@ def _run_q_grid(args: argparse.Namespace) -> None:
                     flush=True,
                 )
     _write_csv(points, Q_GRID_CSV)
-    _plot_q_grid(points, qs, Q_GRID_PNG)
+    _plot_q_grid(points, qs, fixed, Q_GRID_PNG)
     print("break-even batch per (Q, rate):")
     for q in qs:
         for rate in rates:
@@ -1061,7 +1064,7 @@ def _run_q_grid(args: argparse.Namespace) -> None:
             print(f"  Q {q} / rate {rate:g}: {hint}")
 
 
-def _plot_q_grid(points: list[ScanPoint], qs: list, path: str) -> None:
+def _plot_q_grid(points: list[ScanPoint], qs: list, fixed: str, path: str) -> None:
     try:
         import matplotlib
 
@@ -1079,19 +1082,19 @@ def _plot_q_grid(points: list[ScanPoint], qs: list, path: str) -> None:
         for curve in sorted({point.curve for point in facet}):
             serie = sorted(
                 (point for point in facet if point.curve == curve),
-                key=lambda point: point.work,
+                key=lambda point: point.x,
             )
             plot.plot(
-                [point.work for point in serie],
+                [point.x for point in serie],
                 [point.reduction for point in serie],
                 marker="o",
                 label=curve,
             )
         plot.axhline(0.0, color="gray", linewidth=0.8, linestyle="--")
         plot.set_xscale("log")
-        plot.set_xlabel("B*L*H (grid depth)")
+        plot.set_xlabel("batch (B)")
         plot.set_ylabel("total step-time reduction (%)")
-        plot.set_title(f"Q={q} (1+MTP)")
+        plot.set_title(f"Q={q} (1+MTP), {fixed}")
         plot.grid(alpha=0.3)
         plot.legend()
     figure.tight_layout()
