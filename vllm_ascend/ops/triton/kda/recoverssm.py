@@ -8,7 +8,6 @@ verify/commit contracts. Nonzero Q/K vectors are normalized to unit L2 norm.
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-import os
 from typing import Any, Literal
 
 import torch
@@ -31,6 +30,24 @@ RECOVERSSM_COMMIT_UB_HEADROOM_ROWS = 2
 RECOVERSSM_VALUE_TILE = 64
 RECOVERSSM_VALUE_TILE_LARGE = 128
 RECOVERSSM_LARGE_TILE_MIN_PROGRAMS = 96
+
+# Deferred-replay batch threshold, tuned in place: at or above it the commit
+# defers each row's accepted tokens into the next verify's in-kernel fold.
+_DEFERRED_REPLAY_BATCH_THRESHOLD = 32
+
+
+# Live deferral contexts; the verify wrapper looks its staged plan up here.
+_deferred_replay_contexts: list["KDARecoverSSMCommitContext"] = []
+
+
+def _find_replay_context(
+    checkpoint_state: torch.Tensor,
+) -> "KDARecoverSSMCommitContext | None":
+    """The context whose layers own ``checkpoint_state``, if any."""
+    for context in _deferred_replay_contexts:
+        if any(checkpoint_state is checkpoint for checkpoint in context.checkpoints):
+            return context
+    return None
 
 
 @triton.jit
@@ -500,6 +517,8 @@ def _commit_kda_state_kernel(
     decay_base_addrs_ptr,
     normalized_key_base_addrs_ptr,
     batch=None,
+    record_rows_ptr=None,
+    HAS_RECORD_ROWS: tl.constexpr = False,
 ):
     program = tl.program_id(0)
     value_tiles = tl.cdiv(V, BV)
@@ -519,6 +538,10 @@ def _commit_kda_state_kernel(
         pid_b = request_layer // num_layers
         pid_l = request_layer % num_layers
         pid_h = pid_lh % NUM_HEADS
+        # Records sit at the batch row (stock) or the verify's request slot.
+        record_row = pid_b
+        if HAS_RECORD_ROWS:
+            record_row = tl.load(record_rows_ptr + pid_b).to(tl.int64)
 
         commit_len = tl.load(commit_lens_ptr + pid_b)
         source_state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(tl.int64)
@@ -536,7 +559,7 @@ def _commit_kda_state_kernel(
             correction_cache_ptr = correction_cache_base_addr.to(
                 tl.pointer_type(correction_cache_ref_ptr.dtype.element_ty)
             )
-            correction_cache_ptr += pid_b * correction_cache_block_stride + pid_h * stride_correction_cache_head
+            correction_cache_ptr += record_row * correction_cache_block_stride + pid_h * stride_correction_cache_head
 
             offs_k = tl.arange(0, BK)
             offs_v = pid_v * BV + tl.arange(0, BV)
@@ -552,14 +575,14 @@ def _commit_kda_state_kernel(
                 mask_state = (offs_v < V)[:, None] & (offs_k < K)[None, :]
             state_ptrs = source_state_ptr + offs_v[:, None] * stride_state_v + offs_k[None, :] * stride_state_k
             decay_base_addr = tl.load(decay_base_addrs_ptr + pid_l).to(tl.pointer_type(tl.bfloat16))
-            decay_ptr = decay_base_addr + (pid_b * NUM_HEADS + pid_h) * SPEC_QUERY_LEN * K
+            decay_ptr = decay_base_addr + (record_row * NUM_HEADS + pid_h) * SPEC_QUERY_LEN * K
             final_decay = tl.full([BK], 1.0, tl.float32)
             final_correction = tl.zeros([BV, BK], tl.float32)
             boundary_decay = tl.full([BK], 1.0, tl.float32)
             boundary_correction = tl.zeros([BV, BK], tl.float32)
 
             key_base_addr = tl.load(normalized_key_base_addrs_ptr + pid_l).to(tl.pointer_type(tl.bfloat16))
-            normalized_key_ptr = key_base_addr + (pid_b * NUM_HEADS + pid_h) * SPEC_QUERY_LEN * K
+            normalized_key_ptr = key_base_addr + (record_row * NUM_HEADS + pid_h) * SPEC_QUERY_LEN * K
             if batch is not None and not ALIGN_MODE:
                 for reverse_offset in tl.static_range(SPEC_QUERY_LEN):
                     if reverse_offset < commit_len:
@@ -676,7 +699,16 @@ def kda_recoverssm_verify(
     With ``replay_commit_lens`` (fused path), the kernel first folds the
     previous step's accepted tokens into the checkpoint in place, so no
     separate commit kernel is needed for them.
+
+    Without explicit plan arguments, the wrapper reads the staged buffers of
+    the context bound to these caches (persistent tensors the metadata
+    builder rewrites in place each step).
     """
+    if record_indices is None and replay_commit_lens is None:
+        context = _find_replay_context(checkpoint_state)
+        if context is not None and context.replay_staged:
+            record_indices = context.replay_rows
+            replay_commit_lens = context.replay_lens
     if q.ndim != 4 or q.shape[0] != 1:
         raise ValueError("KDA RecoverSSM q must have shape [1, tokens, heads, dim]")
     _, total_tokens, num_heads, key_dim = q.shape
@@ -750,10 +782,12 @@ def kda_recoverssm_verify(
     if replay_commit_lens is not None:
         if replay_commit_lens.device != device:
             raise ValueError("KDA RecoverSSM replay inputs must be on the same device")
-        if replay_commit_lens.shape[0] != batch:
+        if replay_commit_lens.shape[0] < batch:
             raise ValueError("KDA RecoverSSM replay plan must cover every request")
         if record_indices is None:
             raise ValueError("KDA RecoverSSM replay requires record indices")
+        if record_indices.shape[0] < batch:
+            raise ValueError("KDA RecoverSSM record indices must cover every request")
     if total_tokens == 0:
         return out
 
@@ -812,10 +846,7 @@ def kda_recoverssm_verify(
         BV=block_v,
         USE_LOWER_BOUND=lower_bound is not None,
         SPEC_QUERY_LEN=spec_query_len,
-        # The unrolled replay repeats the step's scalar chains (guards,
-        # address arithmetic) once per unrolled copy; the env knob A/Bs
-        # the dynamic-bound loop against it without a code flip.
-        UNROLL_REPLAY=is_a5 and os.environ.get("KDA_UNROLL_REPLAY", "1") != "0",
+        UNROLL_REPLAY=is_a5,
         decay_cache_ptr=decay_cache,
         normalized_key_cache_ptr=normalized_key_cache,
         num_warps=4,
@@ -852,6 +883,17 @@ class KDARecoverSSMCommitContext:
     spec_query_len: int
     conv_dim_stride: int | None
     cache_bindings: tuple[tuple[torch.Tensor, ...], ...]
+    # Fused-replay deferral state, staged in place: ``replay_pending`` holds
+    # each record slot's accepted count awaiting the next verify's fold; the
+    # owner check drops counts a departed request left on a reused slot.
+    replay_pending: torch.Tensor
+    replay_owner: torch.Tensor
+    replay_rows: torch.Tensor
+    replay_lens: torch.Tensor
+    replay_eager: torch.Tensor
+    replay_row_ids: torch.Tensor
+    # True while this step's builder staged a plan.
+    replay_staged: bool = False
 
     def is_bound_to(self, layers: Sequence[Any]) -> bool:
         """Detect cache or scratch-buffer replacement between worker bindings."""
@@ -978,7 +1020,16 @@ class KDARecoverSSMCommitContext:
         decay_base_addrs = _base_addrs(decay_caches)
         normalized_key_base_addrs = _base_addrs(normalized_key_caches)
 
-        return cls(
+        replay_buffers = dict(
+            replay_pending=torch.zeros(max_num_reqs, dtype=torch.int32, device=device),
+            replay_owner=torch.full((max_num_reqs,), NULL_BLOCK_ID, dtype=torch.int32, device=device),
+            replay_rows=torch.arange(max_num_reqs, dtype=torch.int32, device=device),
+            replay_lens=torch.zeros(max_num_reqs, dtype=torch.int32, device=device),
+            replay_eager=torch.zeros(max_num_reqs, dtype=torch.int32, device=device),
+            replay_row_ids=torch.arange(max_num_reqs, dtype=torch.int32, device=device),
+        )
+
+        context = cls(
             decay_caches=decay_caches,
             decay_base_addrs=decay_base_addrs,
             normalized_key_caches=normalized_key_caches,
@@ -1015,7 +1066,90 @@ class KDARecoverSSMCommitContext:
                 conv_ref.stride(1) if all(state.stride(1) == conv_ref.stride(1) for state in conv_states) else None
             ),
             cache_bindings=tuple(tuple(layer.kv_cache) for layer in layers),
+            **replay_buffers,
         )
+        # A context rebuilt for the same layers supersedes the previous one.
+        layers_seq = list(layers)
+        _deferred_replay_contexts[:] = [
+            context
+            for context in _deferred_replay_contexts
+            if not context.is_bound_to(layers_seq)
+        ]
+        _deferred_replay_contexts.append(context)
+        return context
+
+    def stage_replay(
+        self,
+        num_spec_decodes: int,
+        request_indices: torch.Tensor | None,
+        state_indices: torch.Tensor,
+        eager: torch.Tensor | None,
+    ) -> None:
+        """Stage the record slots and replay lens the next verify reads.
+
+        Args:
+            num_spec_decodes: this step's speculative rows.
+            request_indices: each spec row's request index, used as its record
+                slot; None on pure speculative steps (batch rows are the
+                slots).
+            state_indices: each spec row's checkpoint slot; a pending count
+                only replays while the same slot still owns it.
+            eager: per row (1: fold now, e.g. near a mamba block boundary;
+                0: may defer), or None.
+        """
+        if request_indices is None:
+            request_indices = self.replay_row_ids
+        self.replay_rows.fill_(-1)
+        self.replay_lens.zero_()
+        if num_spec_decodes > 0:
+            slots = request_indices[:num_spec_decodes].to(torch.int64)
+            self.replay_rows[:num_spec_decodes] = slots
+            owner_ok = self.replay_owner[slots].to(torch.int64) == state_indices[:num_spec_decodes].to(torch.int64)
+            self.replay_lens[:num_spec_decodes] = torch.where(
+                owner_ok, self.replay_pending[slots], torch.zeros_like(self.replay_lens[:num_spec_decodes])
+            )
+            # Consumed by this step's verify, so no later commit folds them twice.
+            self.replay_pending[slots] = 0
+        self.replay_eager.zero_()
+        if eager is not None:
+            self.replay_eager[:num_spec_decodes].copy_(eager, non_blocking=True)
+        self.replay_staged = True
+
+    def clear_request_slots(self, req_indices: torch.Tensor) -> None:
+        """Reset slots' deferred-replay accounting when their requests
+        prefill again (a newcomer, resume or recompute): the departed owner's
+        pending count must never fold into the fresh state's first verify."""
+        self.replay_pending[req_indices] = 0
+        self.replay_owner[req_indices] = NULL_BLOCK_ID
+
+    def _gate_deferred_commit(
+        self,
+        batch: int,
+        request_indices: torch.Tensor | None,
+        state_indices: torch.Tensor,
+        align_mode: bool,
+    ) -> None:
+        """Route the step's accepted tokens to the pending replay and mask the
+        deferred rows' fold (after the convolution consumed the ungated lens).
+
+        A deferred→immediate flip needs no special case: the next verify still
+        folds the pending lens, then its commit folds its own.
+        """
+        if request_indices is None:
+            request_indices = self.replay_row_ids
+        # Eager rows (near a mamba block boundary) keep the commit path: the
+        # fused replay's in-place writes miss the boundary snapshots.
+        deferred = self.replay_eager[:batch] == 0
+        slots = request_indices[:batch].to(torch.int64)
+        self.replay_pending[slots] = torch.where(
+            deferred, self.commit_lens[:batch], torch.zeros_like(self.commit_lens[:batch])
+        )
+        self.replay_owner[slots] = state_indices[:batch]
+        if align_mode:
+            self.state_commit_lens[:batch].masked_fill_(deferred, 0)
+            self.boundary_commit_lens[:batch].masked_fill_(deferred, 0)
+        else:
+            self.commit_lens[:batch].masked_fill_(deferred, 0)
 
     def commit(
         self,
@@ -1077,6 +1211,9 @@ class KDARecoverSSMCommitContext:
             num_computed_tokens=num_computed_tokens,
             mamba_block_size=mamba_block_size,
         )
+        align_mode = block_table is not None
+        # Unstaged steps always take the stock path.
+        deferred_mode = self.replay_staged and batch >= _DEFERRED_REPLAY_BATCH_THRESHOLD
         compact_conv_state(
             self.conv_states[0],
             self.conv_state_base_addrs,
@@ -1093,6 +1230,9 @@ class KDARecoverSSMCommitContext:
             dim_stride=self.conv_dim_stride,
             null_block_id=NULL_BLOCK_ID,
         )
+        # After the convolution consumed the ungated lens.
+        if deferred_mode:
+            self._gate_deferred_commit(batch, request_indices, state_indices, align_mode)
 
         num_layers = len(self.checkpoints)
         state_ref = self.checkpoints[0]
@@ -1102,7 +1242,6 @@ class KDARecoverSSMCommitContext:
         block_k = triton.next_power_of_2(key_dim)
         matrix_element_size = correction_ref.element_size()
         is_a5 = is_950()
-        align_mode = block_table is not None
         # Most aligned decode steps do not cross a cache-block boundary. Recover
         # them without boundary matrices; only crossing requests use the full path.
         # Both kernels select requests on-device, without synchronizing graph replay.
@@ -1153,12 +1292,17 @@ class KDARecoverSSMCommitContext:
             grid = (get_vectorcore_num(),)
             ordinary_options = {"batch": batch}
             ordinary_meta = {**commit_meta, "num_stages": 1}
+        fold_lens = self.state_commit_lens if align_mode else self.commit_lens
+        # The fold reads the rows the verify wrote (staged slots, or batch rows).
+        record_rows = self.replay_rows if self.replay_staged else None
         _commit_kda_state_kernel[grid](
             *commit_prefix_args,
-            self.state_commit_lens if align_mode else self.commit_lens,
+            fold_lens,
             *commit_suffix_args,
             **ordinary_meta,
             ALIGN_MODE=False,
+            record_rows_ptr=record_rows,
+            HAS_RECORD_ROWS=record_rows is not None,
             **ordinary_options,
         )
         if align_mode:
@@ -1177,8 +1321,11 @@ class KDARecoverSSMCommitContext:
                 *commit_suffix_args,
                 **boundary_meta,
                 ALIGN_MODE=True,
+                record_rows_ptr=record_rows,
+                HAS_RECORD_ROWS=record_rows is not None,
                 **ordinary_options,
             )
+        self.replay_staged = False
 
 
 __all__ = [

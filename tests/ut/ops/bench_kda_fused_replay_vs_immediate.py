@@ -2,14 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Fused-replay vs separate-commit RecoverSSM verify device-kernel latency.
 
-Operator-level A/B of the one change under test - the verify kernel's fused
-replay - with both paths taken from this checkout's operators:
+Operator-level A/B of the deferred-replay mechanism, both sides driving the
+serving code path from this checkout:
 
-* ``immediate``: a plain verify per layer plus the per-step state commit
+* ``immediate``: an unstaged verify per layer plus the per-step state commit
   (the commit kernel folds the accepted records into the checkpoint).
-* ``deferred``: a fused-replay verify per layer only. It folds the previous
-  step's accepted records in-kernel (``replay_commit_lens``); the acceptance
-  count lives in a host tensor, so deferring costs no kernel at all.
+* ``deferred``: the staged path - the verify wrapper injects the context's
+  plan and folds the previous step's accepted records in-kernel, and the
+  gated commit still launches with every row's fold masked to zero. The
+  batch threshold is pinned to 0 for the run; the immediate side never
+  stages, so the pin cannot reach it.
 
 Protocol (from the PR #22516 description, "device kernel performance"),
 mirroring ``benchmarks/benchmark_kda_recoverssm_graph.py``:
@@ -23,10 +25,11 @@ mirroring ``benchmarks/benchmark_kda_recoverssm_graph.py``:
   for the run - the same number ``msprof`` shows. Host dispatch and
   launch-queue gaps cannot enter the timing. Traces land under
   ``npu_profile_trace``.
-* Timing excludes the commit plan and the conv compaction: the immediate
-  commit's plan/conv wrapper kernels are no-op'd after warmup (their lens
-  tensors keep the warmup values), so the table compares the verify and
-  the fold kernels themselves.
+* Timing excludes the commit plan and the conv compaction: both sides'
+  plan/conv wrapper kernels are no-op'd after warmup (their lens tensors
+  keep the warmup values; the deferred side restores its lens before the
+  gate masks them, so the pending accounting stays in steady state), so
+  the table compares the verify and the fold kernels themselves.
 * Verify is the median of the per-execution mean over the L layer calls,
   the commit runs once across the layers, and the total is the median of
   each execution's sum of L verify calls plus its non-verify kernels.
@@ -39,6 +42,16 @@ mirroring ``benchmarks/benchmark_kda_recoverssm_graph.py``:
 
 The deferred path runs in steady state (every verify replays the previous
 step's accepted counts), which is what the engine does between flushes.
+
+Two grids: the default walks the fixed serving shapes across acceptance
+rates; ``--scan`` sweeps one axis at a time (``--axes``, default
+``batch,heads,q,rate``; ``q`` is the speculative window, 1 + MTP steps)
+over its ``--ranges`` spec around the ``--scan-shape B,L,H,K,V,Q``
+baseline, one curve per ``--scan-rate`` (per ``--rate-batches`` on the
+rate axis). Points land in ``kda_scan.csv`` and, when matplotlib is
+available, a per-axis subplot figure ``kda_scan.png`` with the total
+step-time reduction on the y axis; the summary reports each curve's
+break-even (where the deferred side stops losing) and the best point.
 
 Run under ``ASCEND_RT_VISIBLE_DEVICES`` to pick the card (device npu:0).
 """
@@ -131,6 +144,7 @@ def acceptance_counts(pattern: str, batch: int, spec_query_len: int) -> list[int
 @dataclass
 class Case:
     label: str
+    batch: int
     layers: list
     context: Any
     starts: torch.Tensor
@@ -138,19 +152,18 @@ class Case:
     counts: torch.Tensor
     outputs: list
     resets: list
-    # Deferred-only: per-request record slots and the replay lens (the
-    # previous step's acceptance counts; a host tensor, so deferring costs
-    # no kernel).
-    record_rows: torch.Tensor | None = None
-    replay_lens: torch.Tensor | None = None
+
+    def stage(self) -> None:
+        if self.label == "deferred":
+            # Identity slots, exactly what a pure speculative decode step
+            # stages; the counts the previous commit deferred are the replay
+            # lens the wrapper injects at the verify below.
+            self.context.stage_replay(self.batch, None, self.indices, None)
 
     def launch_verify_layer(self, layer) -> None:
-        kwargs = {}
-        if self.label == "deferred":
-            kwargs = dict(
-                record_indices=self.record_rows,
-                replay_commit_lens=self.replay_lens,
-            )
+        # No plan arguments, exactly as the model calls it: the wrapper
+        # injects the staged buffers on the deferred side, and an unstaged
+        # context (the immediate side) stays on the stock kernel.
         records = layer.recoverssm_records
         kda_recoverssm_verify(
             *layer.verify_inputs,
@@ -164,7 +177,6 @@ class Case:
             out=layer.verify_out,
             decay_cache=records.decay_cache,
             normalized_key_cache=records.normalized_key_cache,
-            **kwargs,
         )
 
     def launch_verify(self) -> None:
@@ -172,16 +184,16 @@ class Case:
             self.launch_verify_layer(layer)
 
     def commit(self) -> None:
-        # The immediate path folds the accepted records in the commit
-        # kernel; the deferred path folded them inside its verify calls,
-        # and its acceptance counts live in replay_lens already.
-        if self.label == "immediate":
-            self.context.commit(
-                self.counts, self.indices, self.starts
-            )
+        # The deferred gate masks commit_lens in place and the no-op'd plan
+        # kernel never rewrites them, so each timed execution restores the
+        # lens this step's plan would have written.
+        if self.label == "deferred":
+            self.context.commit_lens[: self.batch].copy_(self.counts)
+        self.context.commit(self.counts, self.indices, self.starts)
 
     def step(self) -> None:
-        """One engine step (warmup only): verify, then commit."""
+        """One engine step (warmup only): stage, verify, then commit."""
+        self.stage()
         self.launch_verify()
         self.commit()
 
@@ -293,8 +305,9 @@ def build_case(shape: tuple, pattern: str, label: str) -> Case:
     context = KDARecoverSSMCommitContext.create(
         layers, spec_query_len=spec_query_len, max_num_reqs=batch
     )
-    case = Case(
+    return Case(
         label=label,
+        batch=batch,
         layers=layers,
         context=context,
         starts=starts,
@@ -303,12 +316,6 @@ def build_case(shape: tuple, pattern: str, label: str) -> Case:
         outputs=outputs,
         resets=resets,
     )
-    if label == "deferred":
-        # Identity slots (this bench keeps every request at its batch row)
-        # and the steady-state replay: the previous step's acceptance counts.
-        case.record_rows = torch.arange(batch, dtype=torch.int32, device=device)
-        case.replay_lens = counts.clamp(0, spec_query_len)
-    return case
 
 
 @contextlib.contextmanager
@@ -412,17 +419,11 @@ def _read_kernel_rows(path: str) -> list[tuple[str, float, float]]:
     return rows
 
 
-def _step_kernels(label: str, num_layers: int) -> list[str]:
-    """The kernel-name marks one execution launches, in order.
-
-    The immediate execution is L verify calls plus the commit fold; the
-    deferred execution is only its L fused-replay verify calls (deferring
-    the acceptance counts costs no kernel).
-    """
-    marks = [VERIFY_MARK] * num_layers
-    if label == "immediate":
-        marks += [COMMIT_MARK]
-    return marks
+def _step_kernels(num_layers: int) -> list[str]:
+    """The kernel-name marks one execution launches, in order: L verify
+    calls plus the commit (the deferred side's commit launches with every
+    fold lens masked to zero)."""
+    return [VERIFY_MARK] * num_layers + [COMMIT_MARK]
 
 
 def _assign_rows(
@@ -435,7 +436,7 @@ def _assign_rows(
     position = 0
     for label in sequence:
         verify, parts = [], []
-        for mark in _step_kernels(label, num_layers):
+        for mark in _step_kernels(num_layers):
             name, duration, _ = rows[position]
             if mark not in name:
                 raise RuntimeError(
@@ -496,6 +497,7 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
 
     def queue_execution(case: Case) -> None:
         case.reset_state()
+        case.stage()
         case.launch_verify()
         case.commit()
 
@@ -521,6 +523,9 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
         sequence,
         num_layers=len(by_label["immediate"].layers),
     )
+    # Context creation registers them; drop the references so a scan's
+    # cases free their caches instead of leaking through the registry.
+    recoverssm_module._deferred_replay_contexts.clear()
     del cases
     gc.collect()
     torch.npu.empty_cache()
@@ -539,6 +544,41 @@ def parse_args() -> argparse.Namespace:
         help="seconds of warmup per case to settle the frequency governor",
     )
     parser.add_argument("--filter", type=str, help="substring filter for case labels")
+    parser.add_argument(
+        "--scan",
+        action="store_true",
+        help="one-at-a-time sweep over --axes instead of the fixed grid;"
+        " writes kda_scan.csv and, with matplotlib, kda_scan.png",
+    )
+    parser.add_argument(
+        "--axes",
+        type=str,
+        default="batch,heads,q,rate",
+        help="axes to sweep (batch, heads, q, layers, rate)",
+    )
+    parser.add_argument(
+        "--scan-shape",
+        type=str,
+        default="32,11,64,128,128,6",
+        help="B,L,H,K,V,Q baseline shape for the scan",
+    )
+    parser.add_argument(
+        "--scan-rate",
+        type=str,
+        default="0.6",
+        help="comma-separated curve rates for the non-rate axes",
+    )
+    parser.add_argument(
+        "--rate-batches",
+        type=str,
+        default="8,32,64",
+        help="comma-separated curve batches for the rate axis",
+    )
+    parser.add_argument(
+        "--ranges",
+        type=str,
+        help='comma-separated per-axis overrides "axis=FROM:TO:STEP"',
+    )
     return parser.parse_args()
 
 
@@ -547,18 +587,7 @@ def shape_label(shape: tuple) -> str:
     return f"{batch} / {num_layers} / {heads} / {spec_query_len}"
 
 
-def main() -> None:
-    args = parse_args()
-    if not torch.npu.is_available():
-        raise SystemExit("requires an Ascend NPU")
-    print(f"operators: {recoverssm_module.__file__}")
-    print("immediate: plain verify + per-step state commit")
-    print("deferred : fused-replay verify (deferring costs no kernel)")
-    print(f"timing: torch_npu.profiler kernel durations (traces in {TRACE_ROOT}/)")
-    print(
-        f"{args.pairs} ABBA pairs ({2 * args.pairs} executions per path),"
-        f" {args.settle:.1f}s settle per case"
-    )
+def _run_grid(args: argparse.Namespace) -> None:
     rows = []
     for shape in SHAPES:
         for rate in RATE_LEVELS:
@@ -579,7 +608,7 @@ def main() -> None:
     print(
         "| B / L / H / Q | Acceptance | immediate verify / layer"
         " | deferred verify / layer | immediate commit"
-        " | deferred extra | immediate total | deferred total"
+        " | deferred commit | immediate total | deferred total"
         " | Total reduction |"
     )
     print("|---|---|" + "---:|" * 7)
@@ -590,6 +619,225 @@ def main() -> None:
             f" | {imm[2]:.2f} | {deferred[2]:.2f} | {reduction:.2f}% |"
         )
         print(cells)
+
+
+# Default FROM:TO:STEP sweeps per axis; --ranges overrides any of them.
+SCAN_RANGES = {
+    "batch": "4:64:4",
+    "heads": "16:64:8",
+    "q": "2:10:2",
+    "layers": "8:24:4",
+    "rate": "0.2:1.0:0.2",
+}
+AXIS_LABEL = {
+    "batch": "batch (B)",
+    "heads": "heads (H)",
+    "q": "spec window Q (1+MTP)",
+    "layers": "layers (L)",
+    "rate": "acceptance rate",
+}
+SCAN_CSV = "kda_scan.csv"
+SCAN_PNG = "kda_scan.png"
+
+
+def _range_values(spec: str, as_float: bool) -> list:
+    lo, hi, step = spec.split(":")
+    if as_float:
+        lo, hi, step = float(lo), float(hi), float(step)
+        count = int((hi - lo) / step + 1e-9) + 1
+        return [round(lo + index * step, 4) for index in range(count)]
+    return list(range(int(lo), int(hi) + 1, int(step)))
+
+
+@dataclass
+class ScanPoint:
+    axis: str
+    x: float
+    curve: str
+    imm: tuple
+    deferred: tuple
+    reduction: float
+
+
+def _break_even(points: list[ScanPoint], axis: str, curve: str) -> float | None:
+    """The sweep value from which the deferred side stops losing.
+
+    Batch-like axes win from some value UP; the rate axis wins from some
+    value DOWN (fewer accepted tokens, less replay work).
+    """
+    serie = sorted(
+        (point for point in points if point.axis == axis and point.curve == curve),
+        key=lambda point: point.x,
+    )
+    order = range(len(serie) - 1, -1, -1) if axis == "rate" else range(len(serie))
+    for index in order:
+        window = serie[: index + 1] if axis == "rate" else serie[index:]
+        if all(point.reduction >= 0 for point in window):
+            return serie[index].x
+    return None
+
+
+def _write_csv(points: list[ScanPoint], path: str) -> None:
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(
+            [
+                "axis",
+                "x",
+                "curve",
+                "imm_verify_layer_us",
+                "deferred_verify_layer_us",
+                "imm_commit_us",
+                "deferred_commit_us",
+                "imm_total_us",
+                "deferred_total_us",
+                "reduction_pct",
+            ]
+        )
+        for point in points:
+            writer.writerow(
+                [
+                    point.axis,
+                    point.x,
+                    point.curve,
+                    f"{point.imm[0]:.3f}",
+                    f"{point.deferred[0]:.3f}",
+                    f"{point.imm[1]:.3f}",
+                    f"{point.deferred[1]:.3f}",
+                    f"{point.imm[2]:.3f}",
+                    f"{point.deferred[2]:.3f}",
+                    f"{point.reduction:.3f}",
+                ]
+            )
+    print(f"csv: {path}")
+
+
+def _plot_scan(points: list[ScanPoint], axes: list, fixed: str, path: str) -> None:
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print(f"matplotlib unavailable; every point is in {SCAN_CSV}")
+        return
+    columns = 2
+    rows = (len(axes) + 1) // 2
+    figure, plots = plt.subplots(
+        rows, columns, figsize=(6.5 * columns, 4.5 * rows), squeeze=False
+    )
+    for index, axis in enumerate(axes):
+        axes_points = [point for point in points if point.axis == axis]
+        plot = plots[index // columns][index % columns]
+        for curve in sorted({point.curve for point in axes_points}):
+            serie = sorted(
+                (point for point in axes_points if point.curve == curve),
+                key=lambda point: point.x,
+            )
+            plot.plot(
+                [point.x for point in serie],
+                [point.reduction for point in serie],
+                marker="o",
+                label=curve,
+            )
+        plot.axhline(0.0, color="gray", linewidth=0.8, linestyle="--")
+        plot.set_xlabel(AXIS_LABEL[axis])
+        plot.set_ylabel("total step-time reduction (%)")
+        plot.set_title(f"varying {AXIS_LABEL[axis]} ({fixed})")
+        plot.grid(alpha=0.3)
+        plot.legend()
+    for index in range(len(axes), rows * columns):
+        plots[index // columns][index % columns].axis("off")
+    figure.tight_layout()
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+    print(f"figure: {path}")
+
+
+def _run_scan(args: argparse.Namespace) -> None:
+    shape = [int(part) for part in args.scan_shape.split(",")]
+    if len(shape) != 6:
+        raise ValueError(f"--scan-shape wants B,L,H,K,V,Q, got {args.scan_shape!r}")
+    fixed = f"L={shape[1]} H={shape[2]} Q={shape[5]}, B={shape[0]} unless swept"
+    rates = [float(rate) for rate in args.scan_rate.split(",")]
+    rate_batches = [int(value) for value in args.rate_batches.split(",")]
+    ranges = dict(SCAN_RANGES)
+    if args.ranges:
+        for spec in args.ranges.split(","):
+            axis, _, value = spec.partition("=")
+            if axis not in ranges:
+                raise ValueError(f"unknown axis {axis!r}; want one of {sorted(ranges)}")
+            ranges[axis] = value
+    axes = [axis.strip() for axis in args.axes.split(",")]
+    for axis in axes:
+        if axis not in ranges:
+            raise ValueError(f"unknown axis {axis!r}; want one of {sorted(ranges)}")
+
+    points: list[ScanPoint] = []
+    for axis in axes:
+        values = _range_values(ranges[axis], axis == "rate")
+        curves = rate_batches if axis == "rate" else rates
+        for curve in curves:
+            for value in values:
+                swept = list(shape)
+                rate = curve
+                if axis == "rate":
+                    swept[0], rate = curve, value
+                else:
+                    swept[{"batch": 0, "layers": 1, "heads": 2, "q": 5}[axis]] = value
+                pattern = RATE_PATTERN.format(rate=rate)
+                stats = measure_case(args, tuple(swept), pattern)
+                imm, deferred = stats["immediate"], stats["deferred"]
+                reduction = (imm[2] - deferred[2]) / imm[2] * 100
+                label = f"batch {curve}" if axis == "rate" else f"rate {curve:.1f}"
+                points.append(ScanPoint(axis, value, label, imm, deferred, reduction))
+                print(
+                    f"{axis} {value} ({label}): immediate total {imm[2]:.2f} µs |"
+                    f" deferred total {deferred[2]:.2f} µs |"
+                    f" reduction {reduction:.2f}%",
+                    flush=True,
+                )
+    _write_csv(points, SCAN_CSV)
+    _plot_scan(points, axes, fixed, SCAN_PNG)
+
+    print("break-even per curve (where the deferred side stops losing):")
+    for axis in axes:
+        for curve in sorted({point.curve for point in points if point.axis == axis}):
+            edge = _break_even(points, axis, curve)
+            direction = "up to" if axis == "rate" else "from"
+            hint = f"{direction} {axis} {edge}" if edge is not None else "never wins"
+            print(f"  {axis} / {curve}: {hint}")
+    best = max(points, key=lambda point: point.reduction)
+    saved = best.imm[2] - best.deferred[2]
+    print(
+        f"best: {best.axis}={best.x} {best.curve}, reduction {best.reduction:.2f}%"
+        f" ({saved:.2f} µs/step)"
+    )
+
+
+def main() -> None:
+    args = parse_args()
+    if not torch.npu.is_available():
+        raise SystemExit("requires an Ascend NPU")
+    print(f"operators: {recoverssm_module.__file__}")
+    print("immediate: stock verify (never staged) + full state commit")
+    print("deferred : staged fused-replay verify + gated zero-lens commit")
+    print(f"timing: torch_npu.profiler kernel durations (traces in {TRACE_ROOT}/)")
+    print(
+        f"{args.pairs} ABBA pairs ({2 * args.pairs} executions per path),"
+        f" {args.settle:.1f}s settle per case"
+    )
+    # The deferred side always defers; the immediate side never stages, so
+    # the pin cannot reach it.
+    saved_threshold = recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD
+    recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD = 0
+    try:
+        if args.scan:
+            _run_scan(args)
+        else:
+            _run_grid(args)
+    finally:
+        recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD = saved_threshold
 
 
 if __name__ == "__main__":
