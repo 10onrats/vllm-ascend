@@ -49,9 +49,12 @@ rates; ``--scan`` sweeps one axis at a time (``--axes``, default
 over its ``--ranges`` spec around the ``--scan-shape B,L,H,K,V,Q``
 baseline, one curve per ``--scan-rate`` (per ``--rate-batches`` on the
 rate axis). Points land in ``kda_scan.csv`` and, when matplotlib is
-available, a per-axis subplot figure ``kda_scan.png`` with the total
-step-time reduction on the y axis; the summary reports each curve's
-break-even (where the deferred side stops losing) and the best point.
+available, two figures: ``kda_scan.png`` (one subplot per axis, the total
+step-time reduction on the y axis) and ``kda_scan_work.png`` (every point
+against ``B*L*H*Q``, one color per rate and one marker per swept axis, a
+collapse test for that composite work variable); the summary reports each
+curve's break-even (where the deferred side stops losing) and the best
+point.
 
 Run under ``ASCEND_RT_VISIBLE_DEVICES`` to pick the card (device npu:0).
 """
@@ -636,8 +639,16 @@ AXIS_LABEL = {
     "layers": "layers (L)",
     "rate": "acceptance rate",
 }
+AXIS_MARK = {
+    "batch": "o",
+    "heads": "s",
+    "q": "^",
+    "layers": "D",
+    "rate": "v",
+}
 SCAN_CSV = "kda_scan.csv"
 SCAN_PNG = "kda_scan.png"
+SCAN_WORK_PNG = "kda_scan_work.png"
 
 
 def _range_values(spec: str, as_float: bool) -> list:
@@ -654,6 +665,8 @@ class ScanPoint:
     axis: str
     x: float
     curve: str
+    rate: float
+    work: int
     imm: tuple
     deferred: tuple
     reduction: float
@@ -685,6 +698,8 @@ def _write_csv(points: list[ScanPoint], path: str) -> None:
                 "axis",
                 "x",
                 "curve",
+                "rate",
+                "work_blhq",
                 "imm_verify_layer_us",
                 "deferred_verify_layer_us",
                 "imm_commit_us",
@@ -700,6 +715,8 @@ def _write_csv(points: list[ScanPoint], path: str) -> None:
                     point.axis,
                     point.x,
                     point.curve,
+                    point.rate,
+                    point.work,
                     f"{point.imm[0]:.3f}",
                     f"{point.deferred[0]:.3f}",
                     f"{point.imm[1]:.3f}",
@@ -754,6 +771,69 @@ def _plot_scan(points: list[ScanPoint], axes: list, fixed: str, path: str) -> No
     print(f"figure: {path}")
 
 
+def _plot_work(points: list[ScanPoint], path: str) -> None:
+    """Every scan point against B*L*H*Q, one color per rate, one marker per
+    swept axis - the collapse of the batch/heads/layers points onto shared
+    curves validates the composite work variable; drifting q points mark
+    Q's independent effect."""
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.lines import Line2D
+    except ImportError:
+        print(f"matplotlib unavailable; every point is in {SCAN_CSV}")
+        return
+    figure, plot = plt.subplots(figsize=(7.5, 5.0))
+    rates = sorted({round(point.rate, 2) for point in points})
+    colors = dict(zip(rates, plt.cm.tab10.colors))
+    for axis in AXIS_MARK:
+        axes_points = [point for point in points if point.axis == axis]
+        for rate in rates:
+            serie = [
+                point for point in axes_points if round(point.rate, 2) == rate
+            ]
+            if not serie:
+                continue
+            plot.scatter(
+                [point.work for point in serie],
+                [point.reduction for point in serie],
+                marker=AXIS_MARK[axis],
+                color=colors[rate],
+            )
+    plot.axhline(0.0, color="gray", linewidth=0.8, linestyle="--")
+    plot.set_xscale("log")
+    plot.set_xlabel("B*L*H*Q (grid depth x spec window)")
+    plot.set_ylabel("total step-time reduction (%)")
+    plot.set_title("all axes vs first-order work per step")
+    plot.grid(alpha=0.3)
+    rate_handles = [
+        Line2D(
+            [], [], color=colors[rate], marker="o", linestyle="", label=f"rate {rate:g}"
+        )
+        for rate in rates
+    ]
+    axis_handles = [
+        Line2D(
+            [],
+            [],
+            color="gray",
+            marker=AXIS_MARK[axis],
+            linestyle="",
+            label=AXIS_LABEL[axis],
+        )
+        for axis in {point.axis for point in points}
+    ]
+    swept_legend = plot.legend(handles=axis_handles, title="swept axis", loc="lower left")
+    plot.add_artist(swept_legend)
+    plot.legend(handles=rate_handles, title="acceptance", loc="best")
+    figure.tight_layout()
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+    print(f"figure: {path}")
+
+
 def _run_scan(args: argparse.Namespace) -> None:
     shape = [int(part) for part in args.scan_shape.split(",")]
     if len(shape) != 6:
@@ -790,7 +870,18 @@ def _run_scan(args: argparse.Namespace) -> None:
                 imm, deferred = stats["immediate"], stats["deferred"]
                 reduction = (imm[2] - deferred[2]) / imm[2] * 100
                 label = f"batch {curve}" if axis == "rate" else f"rate {curve:.1f}"
-                points.append(ScanPoint(axis, value, label, imm, deferred, reduction))
+                points.append(
+                    ScanPoint(
+                        axis,
+                        value,
+                        label,
+                        rate,
+                        swept[0] * swept[1] * swept[2] * swept[5],
+                        imm,
+                        deferred,
+                        reduction,
+                    )
+                )
                 print(
                     f"{axis} {value} ({label}): immediate total {imm[2]:.2f} µs |"
                     f" deferred total {deferred[2]:.2f} µs |"
@@ -799,6 +890,7 @@ def _run_scan(args: argparse.Namespace) -> None:
                 )
     _write_csv(points, SCAN_CSV)
     _plot_scan(points, axes, fixed, SCAN_PNG)
+    _plot_work(points, SCAN_WORK_PNG)
 
     print("break-even per curve (where the deferred side stops losing):")
     for axis in axes:
