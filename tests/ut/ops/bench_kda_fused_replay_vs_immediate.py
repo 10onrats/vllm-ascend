@@ -669,7 +669,10 @@ Q_GRID_PNG = "kda_q_grid.png"
 def _range_values(spec: str, as_float: bool) -> list:
     if "," in spec:
         return [float(part) if as_float else int(part) for part in spec.split(",")]
-    lo, hi, step = spec.split(":")
+    parts = spec.split(":")
+    if len(parts) == 1:
+        return [float(parts[0]) if as_float else int(parts[0])]
+    lo, hi, step = parts
     if as_float:
         lo, hi, step = float(lo), float(hi), float(step)
         count = int((hi - lo) / step + 1e-9) + 1
