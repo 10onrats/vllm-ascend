@@ -785,8 +785,9 @@ def _plot_work(points: list[ScanPoint], path: str) -> None:
     efficiency. ``B*L*H/Q``: the division that flips Q's sign, so every
     factor moves the axis monotonically - a collapse here would be a free
     scaling law; two families means the amortization and efficiency laws
-    keep different shapes. One color per rate, one marker per swept
-    axis."""
+    keep different shapes. One color per rate, one marker per swept axis,
+    each axis's points connected in x order - overlapping curves are the
+    collapse, spread ones the two families."""
     try:
         import matplotlib
 
@@ -800,25 +801,29 @@ def _plot_work(points: list[ScanPoint], path: str) -> None:
     rates = sorted({round(point.rate, 2) for point in points})
     colors = dict(zip(rates, plt.cm.tab10.colors))
 
-    def scatter_points(plot, selection, x_of):
+    def draw_points(plot, selection, x_of):
         for axis in AXIS_MARK:
             for rate in rates:
-                serie = [
-                    point
-                    for point in selection
-                    if point.axis == axis and round(point.rate, 2) == rate
-                ]
+                serie = sorted(
+                    (
+                        point
+                        for point in selection
+                        if point.axis == axis and round(point.rate, 2) == rate
+                    ),
+                    key=lambda point: x_of(point),
+                )
                 if not serie:
                     continue
-                plot.scatter(
+                plot.plot(
                     [x_of(point) for point in serie],
                     [point.reduction for point in serie],
                     marker=AXIS_MARK[axis],
                     color=colors[rate],
+                    linewidth=1.2,
                 )
 
     grid_points = [point for point in points if point.axis != "q"]
-    scatter_points(plots[0], grid_points, lambda point: point.work)
+    draw_points(plots[0], grid_points, lambda point: point.work)
     plots[0].set_xlabel("B*L*H (grid depth)")
     plots[0].set_title("same-sign composite")
 
@@ -844,7 +849,7 @@ def _plot_work(points: list[ScanPoint], path: str) -> None:
     else:
         plots[1].axis("off")
 
-    scatter_points(plots[2], points, lambda point: point.work / point.q)
+    draw_points(plots[2], points, lambda point: point.work / point.q)
     plots[2].set_xlabel("B*L*H/Q (aspect ratio)")
     plots[2].set_title("division hypothesis")
 
