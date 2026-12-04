@@ -680,6 +680,20 @@ def _range_values(spec: str, as_float: bool) -> list:
     return list(range(int(lo), int(hi) + 1, int(step)))
 
 
+def _parse_ranges(spec: str) -> dict[str, str]:
+    """Split a --ranges string into axis specs, keeping value lists intact:
+    a part without "=" continues the previous axis's value list."""
+    parsed: dict[str, str] = {}
+    axis = None
+    for part in spec.split(","):
+        if "=" in part:
+            axis, _, value = part.partition("=")
+            parsed[axis] = value
+        elif axis is not None:
+            parsed[axis] += "," + part
+    return parsed
+
+
 @dataclass
 class ScanPoint:
     axis: str
@@ -918,12 +932,10 @@ def _run_scan(args: argparse.Namespace) -> None:
     rates = [float(rate) for rate in args.scan_rate.split(",")]
     rate_batches = [int(value) for value in args.rate_batches.split(",")]
     ranges = dict(SCAN_RANGES)
-    if args.ranges:
-        for spec in args.ranges.split(","):
-            axis, _, value = spec.partition("=")
-            if axis not in ranges:
-                raise ValueError(f"unknown axis {axis!r}; want one of {sorted(ranges)}")
-            ranges[axis] = value
+    for axis, value in _parse_ranges(args.ranges or "").items():
+        if axis not in ranges:
+            raise ValueError(f"unknown axis {axis!r}; want one of {sorted(ranges)}")
+        ranges[axis] = value
     axes = [axis.strip() for axis in args.axes.split(",")]
     for axis in axes:
         if axis not in ranges:
@@ -992,11 +1004,9 @@ def _run_q_grid(args: argparse.Namespace) -> None:
     qs = [int(value) for value in args.grid.split(",")]
     rates = [float(rate) for rate in args.scan_rate.split(",")]
     batch_values = _range_values(SCAN_RANGES["batch"], False)
-    if args.ranges:
-        for spec in args.ranges.split(","):
-            axis, _, value = spec.partition("=")
-            if axis == "batch":
-                batch_values = _range_values(value, False)
+    for axis, value in _parse_ranges(args.ranges or "").items():
+        if axis == "batch":
+            batch_values = _range_values(value, False)
     points: list[ScanPoint] = []
     for q in qs:
         for rate in rates:
