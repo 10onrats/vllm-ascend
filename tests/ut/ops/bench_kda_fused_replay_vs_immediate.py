@@ -58,6 +58,11 @@ and ``B*L*H/Q`` - the division that flips Q's sign, a free scaling law
 if it collapses); the summary reports each curve's break-even (where the
 deferred side stops losing) and the best point.
 
+``--grid Q1,Q2,...`` stratifies instead of sweeping: one facet per Q
+value, each facet a batch sweep against ``B*L*H`` with one curve per
+``--scan-rate``, plus the break-even batch per (Q, rate) - how the
+threshold moves with the MTP window.
+
 Run under ``ASCEND_RT_VISIBLE_DEVICES`` to pick the card (device npu:0).
 """
 
@@ -556,6 +561,12 @@ def parse_args() -> argparse.Namespace:
         " writes kda_scan.csv and, with matplotlib, kda_scan.png",
     )
     parser.add_argument(
+        "--grid",
+        type=str,
+        help='comma-separated Q values (e.g. "4,6,8"): one facet per Q,'
+        " x=B*L*H via a batch sweep, one curve per --scan-rate",
+    )
+    parser.add_argument(
         "--axes",
         type=str,
         default="batch,heads,q,rate",
@@ -651,6 +662,8 @@ AXIS_MARK = {
 SCAN_CSV = "kda_scan.csv"
 SCAN_PNG = "kda_scan.png"
 SCAN_WORK_PNG = "kda_scan_work.png"
+Q_GRID_CSV = "kda_q_grid.csv"
+Q_GRID_PNG = "kda_q_grid.png"
 
 
 def _range_values(spec: str, as_float: bool) -> list:
@@ -966,6 +979,112 @@ def _run_scan(args: argparse.Namespace) -> None:
     )
 
 
+def _run_q_grid(args: argparse.Namespace) -> None:
+    """One facet per Q: a batch sweep against B*L*H, one curve per rate."""
+    shape = [int(part) for part in args.scan_shape.split(",")]
+    if len(shape) != 6:
+        raise ValueError(f"--scan-shape wants B,L,H,K,V,Q, got {args.scan_shape!r}")
+    qs = [int(value) for value in args.grid.split(",")]
+    rates = [float(rate) for rate in args.scan_rate.split(",")]
+    batch_values = _range_values(SCAN_RANGES["batch"], False)
+    if args.ranges:
+        for spec in args.ranges.split(","):
+            axis, _, value = spec.partition("=")
+            if axis == "batch":
+                batch_values = _range_values(value, False)
+    points: list[ScanPoint] = []
+    for q in qs:
+        for rate in rates:
+            for batch in batch_values:
+                swept = (batch, shape[1], shape[2], shape[3], shape[4], q)
+                pattern = RATE_PATTERN.format(rate=rate)
+                stats = measure_case(args, swept, pattern)
+                imm, deferred = stats["immediate"], stats["deferred"]
+                reduction = (imm[2] - deferred[2]) / imm[2] * 100
+                label = f"rate {rate:.1f}"
+                points.append(
+                    ScanPoint(
+                        "batch",
+                        batch,
+                        label,
+                        rate,
+                        batch * shape[1] * shape[2],
+                        q,
+                        imm,
+                        deferred,
+                        reduction,
+                    )
+                )
+                print(
+                    f"Q {q} batch {batch} ({label}): immediate total {imm[2]:.2f} µs |"
+                    f" deferred total {deferred[2]:.2f} µs |"
+                    f" reduction {reduction:.2f}%",
+                    flush=True,
+                )
+    _write_csv(points, Q_GRID_CSV)
+    _plot_q_grid(points, qs, Q_GRID_PNG)
+    print("break-even batch per (Q, rate):")
+    for q in qs:
+        for rate in rates:
+            serie = sorted(
+                (
+                    point
+                    for point in points
+                    if point.q == q and round(point.rate, 2) == round(rate, 2)
+                ),
+                key=lambda point: point.x,
+            )
+            edge = next(
+                (
+                    serie[index].x
+                    for index in range(len(serie))
+                    if all(point.reduction >= 0 for point in serie[index:])
+                ),
+                None,
+            )
+            hint = f"from batch {edge}" if edge is not None else "never wins"
+            print(f"  Q {q} / rate {rate:g}: {hint}")
+
+
+def _plot_q_grid(points: list[ScanPoint], qs: list, path: str) -> None:
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print(f"matplotlib unavailable; every point is in {Q_GRID_CSV}")
+        return
+    figure, plots = plt.subplots(
+        1, len(qs), figsize=(5.0 * len(qs), 4.5), squeeze=False
+    )
+    for index, q in enumerate(qs):
+        plot = plots[0][index]
+        facet = [point for point in points if point.q == q]
+        for curve in sorted({point.curve for point in facet}):
+            serie = sorted(
+                (point for point in facet if point.curve == curve),
+                key=lambda point: point.work,
+            )
+            plot.plot(
+                [point.work for point in serie],
+                [point.reduction for point in serie],
+                marker="o",
+                label=curve,
+            )
+        plot.axhline(0.0, color="gray", linewidth=0.8, linestyle="--")
+        plot.set_xscale("log")
+        plot.set_xlabel("B*L*H (grid depth)")
+        plot.set_ylabel("total step-time reduction (%)")
+        plot.set_title(f"Q={q} (1+MTP)")
+        plot.grid(alpha=0.3)
+        plot.legend()
+    figure.tight_layout()
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+    print(f"figure: {path}")
+
+
 def main() -> None:
     args = parse_args()
     if not torch.npu.is_available():
@@ -983,7 +1102,9 @@ def main() -> None:
     saved_threshold = recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD
     recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD = 0
     try:
-        if args.scan:
+        if args.grid:
+            _run_q_grid(args)
+        elif args.scan:
             _run_scan(args)
         else:
             _run_grid(args)
