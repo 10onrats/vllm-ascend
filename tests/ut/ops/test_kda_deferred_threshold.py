@@ -416,7 +416,10 @@ def test_prefill_clears_recycled_slot():
     ctx_b = KDARecoverSSMCommitContext.create(
         [layer], spec_query_len=SPEC_QUERY_LEN, max_num_reqs=MAX_REQS
     )
-    assert _deferred_replay_contexts.count(ctx_a) + _deferred_replay_contexts.count(ctx_b) == 1
+    # Identity, not equality: the context dataclass compares tensors field by
+    # field, so `count` across distinct contexts would be ambiguous.
+    assert not any(registered is ctx_a for registered in _deferred_replay_contexts)
+    assert any(registered is ctx_b for registered in _deferred_replay_contexts)
     print("[PASS] admission clears a recycled slot's pending accounting")
 
 
