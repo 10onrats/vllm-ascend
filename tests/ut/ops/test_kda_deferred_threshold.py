@@ -400,7 +400,7 @@ def test_prefill_clears_recycled_slot():
         )
     assert ctx.replay_pending[0].item() == 2
 
-    assert ctx in _deferred_replay_contexts
+    assert any(registered is ctx for registered in _deferred_replay_contexts)
     ctx.clear_request_slots(torch.tensor([0], dtype=torch.int64, device=DEVICE))
     assert ctx.replay_pending[0].item() == 0
     assert ctx.replay_owner[0].item() == NULL_BLOCK_ID
