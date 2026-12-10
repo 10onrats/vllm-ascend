@@ -986,6 +986,8 @@ class KDARecoverSSMCommitContext:
     replay_row_ids: torch.Tensor
     # True while this step's builder staged a plan.
     replay_staged: bool = False
+    # The last commit's deferral decision, for tests and capture-time logs.
+    last_commit_deferred: bool = False
 
     def is_bound_to(self, layers: Sequence[Any]) -> bool:
         """Detect cache or scratch-buffer replacement between worker bindings."""
@@ -1325,6 +1327,7 @@ class KDARecoverSSMCommitContext:
         align_mode = block_table is not None
         # Unstaged steps always take the stock path.
         deferred_mode = self.replay_staged and batch >= _DEFERRED_REPLAY_BATCH_THRESHOLD
+        self.last_commit_deferred = deferred_mode
         compact_conv_state(
             self.conv_states[0],
             self.conv_state_base_addrs,

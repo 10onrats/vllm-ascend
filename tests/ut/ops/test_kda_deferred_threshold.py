@@ -439,6 +439,7 @@ def test_batch_threshold_selects_mode():
             query_start_loc=qsl,
             request_indices=request_indices,
         )
+    assert ctx.last_commit_deferred
     assert ctx.replay_pending[0].item() == 2
     assert ctx.replay_pending[1].item() == 1
 
@@ -452,6 +453,7 @@ def test_batch_threshold_selects_mode():
             query_start_loc=qsl,
             request_indices=request_indices,
         )
+    assert not ctx.last_commit_deferred
     assert ctx.replay_pending[:2].max().item() == 0
     print("[PASS] the batch threshold picks the commit mode")
 
