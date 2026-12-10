@@ -7,17 +7,20 @@ serving code path from this checkout:
 
 * ``immediate``: an unstaged verify per layer plus the per-step state commit
   (the commit kernel folds the accepted records into the checkpoint).
-* ``deferred``: the staged path - the verify wrapper injects the context's
-  plan and folds the previous step's accepted records in-kernel, and the
-  gated commit still launches with every row's fold masked to zero. The
-  batch threshold is pinned to 0 for the run; the immediate side never
-  stages, so the pin cannot reach it.
+* ``deferred`` (the shipped gate): the staged path - the verify wrapper
+  injects the context's plan and folds the previous step's accepted records
+  in-kernel, and the per-row bound decides which rows defer and which fold
+  on the spot. The batch threshold is pinned to 0 for the run; the
+  immediate side never stages, so the pin cannot reach it.
+* ``unbounded`` (pure deferred): the same staged path with the per-row bound
+  disabled, so every row defers - the extreme the shipped gate is compared
+  against.
 
 Protocol (from the PR #22516 description, "device kernel performance"),
 mirroring ``benchmarks/benchmark_kda_recoverssm_graph.py``:
 
-* Each case runs ``2 * --pairs`` executions per path in order-balanced ABBA
-  pairs, so ordering cannot bias the medians.
+* Each path runs ``2 * --pairs`` executions per case in an order-balanced
+  mirror, so ordering cannot bias the medians.
 * Before timing, each case settles the card with sustained steps for
   ``--settle`` seconds, so the frequency governor reaches steady state.
 * Durations are the pure device execution times of the kernels, read from
@@ -152,6 +155,18 @@ def acceptance_counts(pattern: str, batch: int, spec_query_len: int) -> list[int
     return [base + 1] * extra + [base] * (batch - extra)
 
 
+@contextlib.contextmanager
+def _unbounded_deferral():
+    """Defer every row: the pure-deferred extreme, with the per-row bound
+    that the shipped gate applies taken out of the picture."""
+    saved = recoverssm_module._DEFERRED_MAX_COMMIT_LEN
+    recoverssm_module._DEFERRED_MAX_COMMIT_LEN = 1 << 30
+    try:
+        yield
+    finally:
+        recoverssm_module._DEFERRED_MAX_COMMIT_LEN = saved
+
+
 @dataclass
 class Case:
     label: str
@@ -165,7 +180,7 @@ class Case:
     resets: list
 
     def stage(self) -> None:
-        if self.label == "deferred":
+        if self.label != "immediate":
             # Identity slots, exactly what a pure speculative decode step
             # stages; the counts the previous commit deferred are the replay
             # lens the wrapper injects at the verify below.
@@ -198,9 +213,13 @@ class Case:
         # The deferred gate masks commit_lens in place and the no-op'd plan
         # kernel never rewrites them, so each timed execution restores the
         # lens this step's plan would have written.
-        if self.label == "deferred":
+        if self.label != "immediate":
             self.context.commit_lens[: self.batch].copy_(self.counts)
-        self.context.commit(self.counts, self.indices, self.starts)
+        if self.label == "unbounded":
+            with _unbounded_deferral():
+                self.context.commit(self.counts, self.indices, self.starts)
+        else:
+            self.context.commit(self.counts, self.indices, self.starts)
 
     def step(self) -> None:
         """One engine step (warmup only): stage, verify, then commit."""
@@ -449,7 +468,7 @@ def _assign_rows(
     with_plan: bool = False,
 ) -> dict[str, list]:
     """Walk the trace in execution order, per the step's kernel template."""
-    records = {label: [] for label in ("immediate", "deferred")}
+    records = {label: [] for label in dict.fromkeys(sequence)}
     position = 0
     for label in sequence:
         verify, parts = [], []
@@ -498,6 +517,7 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
     cases = (
         build_case(shape, pattern, "immediate"),
         build_case(shape, pattern, "deferred"),
+        build_case(shape, pattern, "unbounded"),
     )
     for case in cases:
         # Warmup with the real kernels: sustained steps settle the card's
@@ -527,12 +547,19 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
         case.launch_verify()
         case.commit()
 
-    # ABBA: each path runs once first and once second per pair, so ordering
-    # cannot bias the medians. The kernels land in the trace in exactly
-    # this order, which is how rows are attributed to a path.
+    # Mirrored order: each path runs as often early as late per round, so
+    # ordering cannot bias the medians. The kernels land in the trace in
+    # exactly this order, which is how rows are attributed to a path.
     sequence = []
     for _ in range(args.pairs):
-        sequence += ["immediate", "deferred", "deferred", "immediate"]
+        sequence += [
+            "immediate",
+            "deferred",
+            "unbounded",
+            "unbounded",
+            "deferred",
+            "immediate",
+        ]
     by_label = {case.label: case for case in cases}
     known = _trace_csvs(TRACE_ROOT)
     with profile(
@@ -658,31 +685,46 @@ def _run_grid(args: argparse.Namespace) -> None:
             if args.filter and args.filter not in label:
                 continue
             stats = measure_case(args, shape, pattern)
-            imm, deferred = stats["immediate"], stats["deferred"]
-            reduction = (imm[2] - deferred[2]) / imm[2] * 100
+            imm, actual, pure = (
+                stats["immediate"],
+                stats["deferred"],
+                stats["unbounded"],
+            )
+            vs_immediate = (imm[2] - actual[2]) / imm[2] * 100
+            vs_pure = (pure[2] - actual[2]) / pure[2] * 100
             mode = stats["modes"]["deferred"]
-            rows.append((shape_label(shape), pattern, imm, deferred, reduction, mode))
+            rows.append(
+                (
+                    shape_label(shape),
+                    pattern,
+                    imm,
+                    actual,
+                    pure,
+                    vs_immediate,
+                    vs_pure,
+                    mode,
+                )
+            )
             print(
-                f"{label}: immediate total {imm[2]:.2f} µs |"
-                f" deferred total {deferred[2]:.2f} µs |"
-                f" reduction {reduction:.2f}% | {mode}",
+                f"{label}: immediate {imm[2]:.2f} µs | actual {actual[2]:.2f} µs"
+                f" ({vs_immediate:+.2f}%) | pure deferred {pure[2]:.2f} µs"
+                f" ({vs_pure:+.2f}%) | {mode}",
                 flush=True,
             )
-    # The commit columns hold every non-verify kernel the step launches, so
-    # their label depends on whether the plan kernels were left in.
-    commit_label = "plan+conv+commit" if args.with_plan else "commit"
+    # Three step times per case: the stock pipeline, the shipped gate, and
+    # the unbounded deferral it is tuned against. A positive delta means the
+    # actual gate is faster than that baseline.
     print(
-        "| B / L / H / Q | Acceptance | immediate verify / layer"
-        f" | deferred verify / layer | immediate {commit_label}"
-        f" | deferred {commit_label} | immediate total | deferred total"
-        " | Total reduction | Actual mode (deferred side) |"
+        "| B / L / H / Q | Acceptance | immediate total | actual total"
+        " | pure-deferred total | actual vs immediate"
+        " | actual vs pure-deferred | Actual mode (deferred side) |"
     )
-    print("|---|---|" + "---:|" * 7 + "---|")
-    for label, pattern, imm, deferred, reduction, mode in rows:
+    print("|---|---|" + "---:|" * 5 + "---|")
+    for label, pattern, imm, actual, pure, vs_immediate, vs_pure, mode in rows:
         cells = (
-            f"| {label} | {pattern} | {imm[0]:.2f} | {deferred[0]:.2f}"
-            f" | {imm[1]:.2f} | {deferred[1]:.2f}"
-            f" | {imm[2]:.2f} | {deferred[2]:.2f} | {reduction:.2f}% | {mode} |"
+            f"| {label} | {pattern} | {imm[2]:.2f} | {actual[2]:.2f}"
+            f" | {pure[2]:.2f} | {vs_immediate:+.2f}% | {vs_pure:+.2f}%"
+            f" | {mode} |"
         )
         print(cells)
 
@@ -1161,15 +1203,16 @@ def main() -> None:
     if not torch.npu.is_available():
         raise SystemExit("requires an Ascend NPU")
     print(f"operators: {recoverssm_module.__file__}")
-    print("immediate: stock verify (never staged) + full state commit")
-    print("deferred : staged fused-replay verify + gated zero-lens commit")
+    print("immediate     : stock verify (never staged) + full state commit")
+    print("actual        : staged fused-replay verify + per-row bound (the gate as shipped)")
+    print("pure deferred : staged fused-replay verify + every row deferred (bound off)")
     print(f"timing: torch_npu.profiler kernel durations (traces in {TRACE_ROOT}/)")
     print(
-        f"{args.pairs} ABBA pairs ({2 * args.pairs} executions per path),"
+        f"{args.pairs} mirrored rounds ({2 * args.pairs} executions per path),"
         f" {args.settle:.1f}s settle per case"
     )
-    # The deferred side always defers; the immediate side never stages, so
-    # the pin cannot reach it.
+    # Both staged sides always defer; the immediate side never stages, so the
+    # pin cannot reach it.
     saved_threshold = recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD
     recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD = 0
     try:
