@@ -10,8 +10,8 @@ serving code path from this checkout:
 * ``deferred`` (the shipped gate): the staged path - the verify wrapper
   injects the context's plan and folds the previous step's accepted records
   in-kernel, and the per-row bound decides which rows defer and which fold
-  on the spot. The batch threshold is pinned to 0 for the run; the
-  immediate side never stages, so the pin cannot reach it.
+  on the spot. The immediate side never stages, so it always takes the stock
+  kernel.
 * ``unbounded`` (pure deferred): the same staged path with the per-row bound
   disabled, so every row defers - the extreme the shipped gate is compared
   against.
@@ -1211,19 +1211,12 @@ def main() -> None:
         f"{args.pairs} mirrored rounds ({2 * args.pairs} executions per path),"
         f" {args.settle:.1f}s settle per case"
     )
-    # Both staged sides always defer; the immediate side never stages, so the
-    # pin cannot reach it.
-    saved_threshold = recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD
-    recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD = 0
-    try:
-        if args.grid:
-            _run_q_grid(args)
-        elif args.scan:
-            _run_scan(args)
-        else:
-            _run_grid(args)
-    finally:
-        recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD = saved_threshold
+    if args.grid:
+        _run_q_grid(args)
+    elif args.scan:
+        _run_scan(args)
+    else:
+        _run_grid(args)
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@
 """Operator-level tests for the fused-replay deferral state machine on Ascend.
 
 Drives ``KDARecoverSSMCommitContext.stage_replay``/``commit`` through the
-boundary cases the acceptance-rate threshold creates:
+boundary cases the per-row deferral bound creates:
 
     1. a deferred steady state (the commit defers, the next verify folds in
        kernel) matches the stock commit-then-verify pipeline across steps
@@ -21,9 +21,8 @@ boundary cases the acceptance-rate threshold creates:
     6. a slot whose request prefills again is cleared (the builder's signal
        for a newcomer, resume or recompute), even when the newcomer repeats
        the departed owner's (request slot, state slot) pair
-    7. the batch threshold picks the mode: below it the commit folds
-       immediately, at or above it the accepted tokens move to the pending
-       replay
+    7. the per-row bound picks the mode row by row: a row that accepted more
+       than it folds on the spot, the others move to the pending replay
 
 The multi-step pipelines route records through NON-identity request slots
 and feed the deferred side's commit a slot-indexed acceptance buffer (as
@@ -165,14 +164,14 @@ def _verify(layer, q, k, v, raw_g, raw_beta, state_indices, qsl):
 
 @contextmanager
 def _deferred_mode(deferred: bool):
-    """Pin the batch threshold so the gate always (or never) trips; the
-    commit reads the module constant in place, at commit time."""
-    saved = recoverssm._DEFERRED_REPLAY_BATCH_THRESHOLD
-    recoverssm._DEFERRED_REPLAY_BATCH_THRESHOLD = 1 if deferred else 1 << 30
+    """Pin the per-row bound so the step defers every row (or folds every
+    row on the spot); the commit reads the module constant at commit time."""
+    saved = recoverssm._DEFERRED_MAX_COMMIT_LEN
+    recoverssm._DEFERRED_MAX_COMMIT_LEN = 1 << 30 if deferred else 0
     try:
         yield
     finally:
-        recoverssm._DEFERRED_REPLAY_BATCH_THRESHOLD = saved
+        recoverssm._DEFERRED_MAX_COMMIT_LEN = saved
 
 
 def _accepteds_slot_buffer(pattern, slots):
@@ -421,41 +420,37 @@ def test_prefill_clears_recycled_slot():
     print("[PASS] admission clears a recycled slot's pending accounting")
 
 
-def test_batch_threshold_selects_mode():
-    """Below the threshold the commit folds immediately (the pending replay
-    stays empty); at or above it the accepted tokens move to the pending
-    replay for the next verify's in-kernel fold."""
-    ctx, _ = _make_context()
+def test_staging_picks_the_step_mode():
+    """A staged commit moves the accepted tokens to the pending replay; the
+    same commit on an unstaged context folds them on the spot and leaves
+    nothing pending."""
     state_indices = torch.tensor([1, 2], dtype=torch.int32, device=DEVICE)
     request_indices = torch.tensor([0, 1], dtype=torch.int32, device=DEVICE)
     qsl = torch.tensor([0, SPEC_QUERY_LEN, 2 * SPEC_QUERY_LEN], dtype=torch.int32, device=DEVICE)
     accepted = torch.tensor([2, 1], dtype=torch.int32, device=DEVICE)
 
-    ctx.stage_replay(2, request_indices, state_indices, None)
-    with _deferred_mode(True):
-        ctx.commit(
-            num_accepted_tokens=accepted,
-            state_indices=state_indices,
-            query_start_loc=qsl,
-            request_indices=request_indices,
-        )
-    assert ctx.last_commit_deferred
-    assert ctx.replay_pending[0].item() == 2
-    assert ctx.replay_pending[1].item() == 1
+    staged, _ = _make_context()
+    staged.stage_replay(2, request_indices, state_indices, None)
+    staged.commit(
+        num_accepted_tokens=accepted,
+        state_indices=state_indices,
+        query_start_loc=qsl,
+        request_indices=request_indices,
+    )
+    assert staged.last_commit_deferred
+    assert staged.replay_pending[0].item() == 2
+    assert staged.replay_pending[1].item() == 1
 
-    # The staging consumed the counts; an immediate commit folds its own
-    # tokens on the spot and leaves nothing pending.
-    ctx.stage_replay(2, request_indices, state_indices, None)
-    with _deferred_mode(False):
-        ctx.commit(
-            num_accepted_tokens=accepted,
-            state_indices=state_indices,
-            query_start_loc=qsl,
-            request_indices=request_indices,
-        )
-    assert not ctx.last_commit_deferred
-    assert ctx.replay_pending[:2].max().item() == 0
-    print("[PASS] the batch threshold picks the commit mode")
+    unstaged, _ = _make_context()
+    unstaged.commit(
+        num_accepted_tokens=accepted,
+        state_indices=state_indices,
+        query_start_loc=qsl,
+        request_indices=request_indices,
+    )
+    assert not unstaged.last_commit_deferred
+    assert unstaged.replay_pending[:2].max().item() == 0
+    print("[PASS] staging picks the commit mode")
 
 
 def test_long_rows_fold_immediately():

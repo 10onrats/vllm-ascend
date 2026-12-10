@@ -32,9 +32,6 @@ RECOVERSSM_VALUE_TILE = 64
 RECOVERSSM_VALUE_TILE_LARGE = 128
 RECOVERSSM_LARGE_TILE_MIN_PROGRAMS = 96
 
-# Deferred-replay batch threshold, tuned in place: at or above it the commit
-# defers each row's accepted tokens into the next verify's in-kernel fold.
-_DEFERRED_REPLAY_BATCH_THRESHOLD = 32
 # Per-row bound on the deferral. The commit saving is a fixed per-row state
 # reload, while the fused verify's fold costs more per token than the commit
 # kernel's, so rows that accepted more than this fold on the commit path.
@@ -1325,8 +1322,9 @@ class KDARecoverSSMCommitContext:
             mamba_block_size=mamba_block_size,
         )
         align_mode = block_table is not None
-        # Unstaged steps always take the stock path.
-        deferred_mode = self.replay_staged and batch >= _DEFERRED_REPLAY_BATCH_THRESHOLD
+        # Unstaged steps always take the stock path. Staging happens on every
+        # decode step, so the per-row bound is what decides each row.
+        deferred_mode = self.replay_staged
         self.last_commit_deferred = deferred_mode
         compact_conv_state(
             self.conv_states[0],
