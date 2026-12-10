@@ -54,6 +54,10 @@ def measure(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
 
     num_layers = len(case.layers)
     expected = args.execs * num_layers
+    # Deferred steady state: seed this step's acceptance into the pending
+    # slots so the profiled verifies fold real replay lens.
+    case.context.commit_lens[: case.batch].copy_(case.counts)
+    case.stage()
     known = bench._trace_csvs(bench.TRACE_ROOT)
     with profile(
         activities=[ProfilerActivity.NPU],
