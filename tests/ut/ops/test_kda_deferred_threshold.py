@@ -486,6 +486,28 @@ def test_long_rows_fold_immediately():
     print("[PASS] long rows fold immediately instead of deferring")
 
 
+def test_mixed_rows_match_stock():
+    """A step can defer some rows and fold others on the spot: the short row's
+    tokens wait for the next verify while the long row folds in its commit.
+    The pipeline must still match the stock one step by step."""
+    saved = recoverssm._DEFERRED_MAX_COMMIT_LEN
+    recoverssm._DEFERRED_MAX_COMMIT_LEN = 1
+    try:
+        ctx, ctx_ref, layer, layer_ref, outs, outs_ref = _run_pipeline(
+            modes=[True, True, True, False],
+            accepted_per_step=_accepteds([[2, 1], [2, 1], [2, 1], [2, 1]]),
+        )
+    finally:
+        recoverssm._DEFERRED_MAX_COMMIT_LEN = saved
+    for step, (out, out_ref) in enumerate(zip(outs, outs_ref)):
+        torch.testing.assert_close(out.double().cpu(), out_ref.double().cpu(), rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(
+        layer.kv_cache[1].double().cpu(), layer_ref.kv_cache[1].double().cpu(),
+        rtol=1e-3, atol=1e-3,
+    )
+    print("[PASS] mixed immediate/deferred rows match the stock pipeline")
+
+
 def test_stage_replay_resets_the_row_tail():
     """Batch rows padded past this step's spec rows must stage no record
     slot: the verify grid still covers them, and a stale slot would fold a
