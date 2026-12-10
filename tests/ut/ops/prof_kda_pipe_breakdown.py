@@ -334,29 +334,34 @@ def profile_case(args: argparse.Namespace, shape: tuple, pattern: str, label: st
     torch.npu.synchronize()
     if not all(torch.isfinite(output).all().item() for output in case.outputs):
         raise RuntimeError(f"non-finite verify output for {shape} {pattern} ({label})")
-    # Deferred steady state, following the engine's per-step order: the
-    # previous commit left this step's acceptance in replay_pending, so
-    # stage() turns it into the replay lens the verify folds, and the
-    # commit below re-seeds the counts it just deferred. Every round must
-    # stage because commit() clears replay_staged; without it all but the
-    # first round silently take the immediate path.
-    if label == "deferred":
+    # Force the requested path for the whole window. The deferred side is
+    # pinned below the batch threshold and staged before every verify and
+    # commit; commit() clears replay_staged, so a single stage would let
+    # every later round fall back to the stock path. The immediate side is
+    # never staged, so its commit folds in full.
+    forced_deferred = label == "deferred"
+    saved_threshold = recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD
+    if forced_deferred:
+        recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD = 0
         case.context.replay_pending.zero_()
         case.context.commit_lens[: case.batch].copy_(case.counts)
         case.stage()
     known = _metric_csvs(TRACE_ROOT)
-    with profile(
-        activities=[ProfilerActivity.NPU],
-        on_trace_ready=tensorboard_trace_handler(TRACE_ROOT),
-        **_pipe_profiler_options(),
-    ), skipped_kernels(recoverssm_module, PLAN_KERNELS):
-        for _ in range(args.executions):
-            case.reset_state()
-            if label == "deferred":
-                case.stage()
-            case.launch_verify()
-            case.commit()
-        torch.npu.synchronize()
+    try:
+        with profile(
+            activities=[ProfilerActivity.NPU],
+            on_trace_ready=tensorboard_trace_handler(TRACE_ROOT),
+            **_pipe_profiler_options(),
+        ), skipped_kernels(recoverssm_module, PLAN_KERNELS):
+            for _ in range(args.executions):
+                case.reset_state()
+                if forced_deferred:
+                    case.stage()
+                case.launch_verify()
+                case.commit()
+            torch.npu.synchronize()
+    finally:
+        recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD = saved_threshold
     fresh = sorted(_metric_csvs(TRACE_ROOT) - known)
     if not fresh:
         raise RuntimeError(
