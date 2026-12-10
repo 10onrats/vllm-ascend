@@ -430,24 +430,30 @@ def _read_kernel_rows(path: str) -> list[tuple[str, float, float]]:
     return rows
 
 
-def _step_kernels(num_layers: int) -> list[str]:
+def _step_kernels(num_layers: int, with_plan: bool = False) -> list[str]:
     """The kernel-name marks one execution launches, in order: L verify
     calls plus the commit (the deferred side's commit launches with every
-    fold lens masked to zero)."""
-    return [VERIFY_MARK] * num_layers + [COMMIT_MARK]
+    fold lens masked to zero). With ``with_plan``, the commit's plan and
+    convolution-compaction kernels run for real and are timed too, which
+    is what the engine pays per step."""
+    marks = [VERIFY_MARK] * num_layers
+    if with_plan:
+        marks += [PLAN_COMMIT_MARK, CONV_MARK]
+    return marks + [COMMIT_MARK]
 
 
 def _assign_rows(
     rows: list[tuple[str, float, float]],
     sequence: list[str],
     num_layers: int,
+    with_plan: bool = False,
 ) -> dict[str, list]:
     """Walk the trace in execution order, per the step's kernel template."""
     records = {label: [] for label in ("immediate", "deferred")}
     position = 0
     for label in sequence:
         verify, parts = [], []
-        for mark in _step_kernels(num_layers):
+        for mark in _step_kernels(num_layers, with_plan):
             name, duration, _ = rows[position]
             if mark not in name:
                 raise RuntimeError(
@@ -524,7 +530,7 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
         activities=[ProfilerActivity.NPU],
         on_trace_ready=tensorboard_trace_handler(TRACE_ROOT),
         **_profiler_options(),
-    ), skipped_kernels(recoverssm_module, PLAN_KERNELS):
+    ), skipped_kernels(recoverssm_module, () if args.with_plan else PLAN_KERNELS):
         for label in sequence:
             queue_execution(by_label[label])
         torch.npu.synchronize()
@@ -533,6 +539,7 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
         rows,
         sequence,
         num_layers=len(by_label["immediate"].layers),
+        with_plan=args.with_plan,
     )
     # Context creation registers them; drop the references so a scan's
     # cases free their caches instead of leaking through the registry.
@@ -555,6 +562,12 @@ def parse_args() -> argparse.Namespace:
         help="seconds of warmup per case to settle the frequency governor",
     )
     parser.add_argument("--filter", type=str, help="substring filter for case labels")
+    parser.add_argument(
+        "--with-plan",
+        action="store_true",
+        help="time the commit plan and convolution compaction instead of"
+        " no-op'ing them, so the totals match what the engine pays per step",
+    )
     parser.add_argument(
         "--scan",
         action="store_true",
@@ -622,10 +635,13 @@ def _run_grid(args: argparse.Namespace) -> None:
                 f" reduction {reduction:.2f}%",
                 flush=True,
             )
+    # The commit columns hold every non-verify kernel the step launches, so
+    # their label depends on whether the plan kernels were left in.
+    commit_label = "plan+conv+commit" if args.with_plan else "commit"
     print(
         "| B / L / H / Q | Acceptance | immediate verify / layer"
-        " | deferred verify / layer | immediate commit"
-        " | deferred commit | immediate total | deferred total"
+        f" | deferred verify / layer | immediate {commit_label}"
+        f" | deferred {commit_label} | immediate total | deferred total"
         " | Total reduction |"
     )
     print("|---|---|" + "---:|" * 7)
