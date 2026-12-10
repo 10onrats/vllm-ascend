@@ -35,7 +35,9 @@ RECOVERSSM_LARGE_TILE_MIN_PROGRAMS = 96
 # Per-row bound on the deferral. The commit saving is a fixed per-row state
 # reload, while the fused verify's fold costs more per token than the commit
 # kernel's, so rows that accepted more than this fold on the commit path.
-_DEFERRED_MAX_COMMIT_LEN = 3
+# Measured on 950DT: a 3-token row already costs more to fold in the verify
+# than its state reload saves, so the bound sits one below the window.
+_DEFERRED_MAX_COMMIT_LEN = 2
 # Staging runs in the metadata builder, outside ACL graph capture, so its
 # host launch cost is paid every step.
 _REPLAY_STAGE_BLOCK = 256
