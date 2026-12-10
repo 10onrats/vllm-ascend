@@ -35,6 +35,9 @@ RECOVERSSM_LARGE_TILE_MIN_PROGRAMS = 96
 # Deferred-replay batch threshold, tuned in place: at or above it the commit
 # defers each row's accepted tokens into the next verify's in-kernel fold.
 _DEFERRED_REPLAY_BATCH_THRESHOLD = 32
+# Staging runs in the metadata builder, outside ACL graph capture, so its
+# host launch cost is paid every step.
+_REPLAY_STAGE_BLOCK = 256
 
 
 # Live deferral contexts; the verify wrapper looks its staged plan up here.
@@ -897,6 +900,49 @@ def kda_recoverssm_verify(
     return out
 
 
+# The eager staging path issued ~14 tiny kernels per step (fills, casts,
+# gathers, scatters), each paying a full host launch on the critical path
+# between the sampler and the next verify. This kernel folds them into one.
+@triton.jit
+def _kda_stage_replay_kernel(
+    request_indices_ptr,
+    stride_request_indices,
+    state_indices_ptr,
+    stride_state_indices,
+    pending_ptr,
+    owner_ptr,
+    rows_ptr,
+    lens_ptr,
+    eager_ptr,
+    num_spec_decodes,
+    num_rows,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row_mask = offs < num_rows
+    batch_mask = offs < num_spec_decodes
+    # Rows past this step's batch keep no record slot and replay nothing.
+    slot = tl.load(
+        request_indices_ptr + offs * stride_request_indices,
+        mask=batch_mask,
+        other=-1,
+    ).to(tl.int64)
+    state_idx = tl.load(
+        state_indices_ptr + offs * stride_state_indices,
+        mask=batch_mask,
+        other=-1,
+    ).to(tl.int64)
+    owner = tl.load(owner_ptr + slot, mask=batch_mask, other=-1).to(tl.int64)
+    pending = tl.load(pending_ptr + slot, mask=batch_mask, other=0)
+    # A pending count only replays while the same checkpoint slot owns it.
+    replay_len = tl.where(owner == state_idx, pending, 0)
+    tl.store(rows_ptr + offs, slot.to(tl.int32), mask=row_mask)
+    tl.store(lens_ptr + offs, replay_len.to(tl.int32), mask=row_mask)
+    tl.store(eager_ptr + offs, 0, mask=row_mask)
+    # Consumed by this step's verify, so no later commit folds them twice.
+    tl.store(pending_ptr + slot, 0, mask=batch_mask)
+
+
 @dataclass
 class KDARecoverSSMCommitContext:
     conv_states: tuple[torch.Tensor, ...]
@@ -1154,19 +1200,23 @@ class KDARecoverSSMCommitContext:
         """
         if request_indices is None:
             request_indices = self.replay_row_ids
-        self.replay_rows.fill_(-1)
-        self.replay_lens.zero_()
-        if num_spec_decodes > 0:
-            slots = request_indices[:num_spec_decodes].to(torch.int64)
-            self.replay_rows[:num_spec_decodes] = slots
-            owner_ok = self.replay_owner[slots].to(torch.int64) == state_indices[:num_spec_decodes].to(torch.int64)
-            self.replay_lens[:num_spec_decodes] = torch.where(
-                owner_ok, self.replay_pending[slots], torch.zeros_like(self.replay_lens[:num_spec_decodes])
-            )
-            # Consumed by this step's verify, so no later commit folds them twice.
-            self.replay_pending[slots] = 0
-        self.replay_eager.zero_()
+        num_rows = self.replay_rows.shape[0]
+        _kda_stage_replay_kernel[(triton.cdiv(num_rows, _REPLAY_STAGE_BLOCK),)](
+            request_indices,
+            request_indices.stride(0),
+            state_indices,
+            state_indices.stride(0),
+            self.replay_pending,
+            self.replay_owner,
+            self.replay_rows,
+            self.replay_lens,
+            self.replay_eager,
+            num_spec_decodes,
+            num_rows,
+            BLOCK=_REPLAY_STAGE_BLOCK,
+        )
         if eager is not None:
+            # Host-side boundary mask; the kernel already zeroed the tail.
             self.replay_eager[:num_spec_decodes].copy_(eager, non_blocking=True)
         self.replay_staged = True
 

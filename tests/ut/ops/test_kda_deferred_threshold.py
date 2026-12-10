@@ -458,5 +458,45 @@ def test_batch_threshold_selects_mode():
     print("[PASS] the batch threshold picks the commit mode")
 
 
+def test_stage_replay_resets_the_row_tail():
+    """Batch rows padded past this step's spec rows must stage no record
+    slot: the verify grid still covers them, and a stale slot would fold a
+    departed request's records into an unrelated checkpoint."""
+    ctx, _ = _make_context()
+    state_indices = torch.tensor([1, 2], dtype=torch.int32, device=DEVICE)
+    request_indices = torch.tensor([0, 1], dtype=torch.int32, device=DEVICE)
+    qsl = torch.tensor([0, SPEC_QUERY_LEN, 2 * SPEC_QUERY_LEN], dtype=torch.int32, device=DEVICE)
+    accepted = torch.tensor([2, 1], dtype=torch.int32, device=DEVICE)
+
+    ctx.stage_replay(2, request_indices, state_indices, None)
+    with _deferred_mode(True):
+        ctx.commit(
+            num_accepted_tokens=accepted,
+            state_indices=state_indices,
+            query_start_loc=qsl,
+            request_indices=request_indices,
+        )
+
+    # The next step stages one row; the other row's slot must not survive.
+    ctx.stage_replay(1, request_indices[:1], state_indices[:1], None)
+    assert ctx.replay_rows.tolist() == [0, -1, -1, -1, -1, -1, -1, -1]
+    assert ctx.replay_lens.tolist() == [2, 0, 0, 0, 0, 0, 0, 0]
+    print("[PASS] staging resets the padded row tail")
+
+
+def test_stage_replay_copies_the_eager_mask():
+    """The builder's host-side boundary mask marks rows that must keep the
+    commit path; the rest of the buffer stays zero so no stale row defers."""
+    ctx, _ = _make_context()
+    state_indices = torch.tensor([1, 2], dtype=torch.int32, device=DEVICE)
+    request_indices = torch.tensor([0, 1], dtype=torch.int32, device=DEVICE)
+    eager = torch.tensor([1, 0], dtype=torch.int32)
+
+    ctx.stage_replay(2, request_indices, state_indices, eager)
+    torch.npu.synchronize()
+    assert ctx.replay_eager.tolist() == [1, 0, 0, 0, 0, 0, 0, 0]
+    print("[PASS] staging copies the eager boundary mask")
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
