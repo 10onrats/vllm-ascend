@@ -334,11 +334,12 @@ def profile_case(args: argparse.Namespace, shape: tuple, pattern: str, label: st
     torch.npu.synchronize()
     if not all(torch.isfinite(output).all().item() for output in case.outputs):
         raise RuntimeError(f"non-finite verify output for {shape} {pattern} ({label})")
-    # Deferred steady state. The warmup ends with a commit whose lens the
-    # no-op'd plan kernel leaves behind, so the acceptance counts must be
-    # seeded into replay_pending once; after that each round's commit
-    # re-seeds them for the next verify. Staging in the profiled loop would
-    # zero the pending counts before they are ever folded.
+    # Deferred steady state, following the engine's per-step order: the
+    # previous commit left this step's acceptance in replay_pending, so
+    # stage() turns it into the replay lens the verify folds, and the
+    # commit below re-seeds the counts it just deferred. Every round must
+    # stage because commit() clears replay_staged; without it all but the
+    # first round silently take the immediate path.
     if label == "deferred":
         case.context.replay_pending.zero_()
         case.context.commit_lens[: case.batch].copy_(case.counts)
@@ -351,6 +352,8 @@ def profile_case(args: argparse.Namespace, shape: tuple, pattern: str, label: st
     ), skipped_kernels(recoverssm_module, PLAN_KERNELS):
         for _ in range(args.executions):
             case.reset_state()
+            if label == "deferred":
+                case.stage()
             case.launch_verify()
             case.commit()
         torch.npu.synchronize()
