@@ -512,6 +512,15 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
                 f"non-finite verify output for {shape} {pattern} ({case.label})"
             )
 
+    # Read what the gate picked before the profiler resets the cases: the
+    # label alone cannot tell a fully deferred step from one where the
+    # per-row bound folded every row on the spot.
+    modes = {}
+    for case in cases:
+        case.step()
+        torch.npu.synchronize()
+        modes[case.label] = _mode_summary(case)
+
     def queue_execution(case: Case) -> None:
         case.reset_state()
         case.stage()
@@ -547,7 +556,10 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
     del cases
     gc.collect()
     torch.npu.empty_cache()
-    return {label: _medians(entries) for label, entries in records.items()}
+    return {
+        **{label: _medians(entries) for label, entries in records.items()},
+        "modes": modes,
+    }
 
 
 def parse_args() -> argparse.Namespace:
@@ -617,6 +629,26 @@ def shape_label(shape: tuple) -> str:
     return f"{batch} / {num_layers} / {heads} / {spec_query_len}"
 
 
+def _mode_summary(case: Case) -> str:
+    """What the gate picked on a real step, not just the case's label."""
+    context = case.context
+    batch = case.batch
+    # ``replay_pending`` is indexed by request slot (1..batch here), and the
+    # commit zeroes the slots it just routed to the next verify.
+    pending = context.replay_pending[case.indices]
+    deferred_rows = int((pending > 0).sum().item())
+    deferred_tokens = int(pending.sum().item())
+    folded = context.commit_lens[:batch]
+    folded_rows = int((folded > 0).sum().item())
+    folded_tokens = int(folded.sum().item())
+    step = "deferred" if context.last_commit_deferred else "immediate"
+    return (
+        f"step {step}, deferred {deferred_rows}/{batch} rows"
+        f" ({deferred_tokens} tok), folded now {folded_rows}/{batch} rows"
+        f" ({folded_tokens} tok)"
+    )
+
+
 def _run_grid(args: argparse.Namespace) -> None:
     rows = []
     for shape in SHAPES:
@@ -628,11 +660,12 @@ def _run_grid(args: argparse.Namespace) -> None:
             stats = measure_case(args, shape, pattern)
             imm, deferred = stats["immediate"], stats["deferred"]
             reduction = (imm[2] - deferred[2]) / imm[2] * 100
-            rows.append((shape_label(shape), pattern, imm, deferred, reduction))
+            mode = stats["modes"]["deferred"]
+            rows.append((shape_label(shape), pattern, imm, deferred, reduction, mode))
             print(
                 f"{label}: immediate total {imm[2]:.2f} µs |"
                 f" deferred total {deferred[2]:.2f} µs |"
-                f" reduction {reduction:.2f}%",
+                f" reduction {reduction:.2f}% | {mode}",
                 flush=True,
             )
     # The commit columns hold every non-verify kernel the step launches, so
@@ -642,14 +675,14 @@ def _run_grid(args: argparse.Namespace) -> None:
         "| B / L / H / Q | Acceptance | immediate verify / layer"
         f" | deferred verify / layer | immediate {commit_label}"
         f" | deferred {commit_label} | immediate total | deferred total"
-        " | Total reduction |"
+        " | Total reduction | Actual mode (deferred side) |"
     )
-    print("|---|---|" + "---:|" * 7)
-    for label, pattern, imm, deferred, reduction in rows:
+    print("|---|---|" + "---:|" * 7 + "---|")
+    for label, pattern, imm, deferred, reduction, mode in rows:
         cells = (
             f"| {label} | {pattern} | {imm[0]:.2f} | {deferred[0]:.2f}"
             f" | {imm[1]:.2f} | {deferred[1]:.2f}"
-            f" | {imm[2]:.2f} | {deferred[2]:.2f} | {reduction:.2f}% |"
+            f" | {imm[2]:.2f} | {deferred[2]:.2f} | {reduction:.2f}% | {mode} |"
         )
         print(cells)
 
@@ -991,7 +1024,7 @@ def _run_scan(args: argparse.Namespace) -> None:
                 print(
                     f"{axis} {value} ({label}): immediate total {imm[2]:.2f} µs |"
                     f" deferred total {deferred[2]:.2f} µs |"
-                    f" reduction {reduction:.2f}%",
+                    f" reduction {reduction:.2f}% | {stats['modes']['deferred']}",
                     flush=True,
                 )
     _write_csv(points, SCAN_CSV)
@@ -1052,7 +1085,7 @@ def _run_q_grid(args: argparse.Namespace) -> None:
                 print(
                     f"Q {q} batch {batch} ({label}): immediate total {imm[2]:.2f} µs |"
                     f" deferred total {deferred[2]:.2f} µs |"
-                    f" reduction {reduction:.2f}%",
+                    f" reduction {reduction:.2f}% | {stats['modes']['deferred']}",
                     flush=True,
                 )
     _write_csv(points, Q_GRID_CSV)
