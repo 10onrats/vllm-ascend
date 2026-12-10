@@ -35,6 +35,10 @@ RECOVERSSM_LARGE_TILE_MIN_PROGRAMS = 96
 # Deferred-replay batch threshold, tuned in place: at or above it the commit
 # defers each row's accepted tokens into the next verify's in-kernel fold.
 _DEFERRED_REPLAY_BATCH_THRESHOLD = 32
+# Per-row bound on the deferral. The commit saving is a fixed per-row state
+# reload, while the fused verify's fold costs more per token than the commit
+# kernel's, so rows that accepted more than this fold on the commit path.
+_DEFERRED_MAX_COMMIT_LEN = 3
 # Staging runs in the metadata builder, outside ACL graph capture, so its
 # host launch cost is paid every step.
 _REPLAY_STAGE_BLOCK = 256
@@ -1244,7 +1248,9 @@ class KDARecoverSSMCommitContext:
             request_indices = self.replay_row_ids
         # Eager rows (near a mamba block boundary) keep the commit path: the
         # fused replay's in-place writes miss the boundary snapshots.
-        deferred = self.replay_eager[:batch] == 0
+        deferred = (self.replay_eager[:batch] == 0) & (
+            self.commit_lens[:batch] <= _DEFERRED_MAX_COMMIT_LEN
+        )
         slots = request_indices[:batch].to(torch.int64)
         self.replay_pending[slots] = torch.where(
             deferred, self.commit_lens[:batch], torch.zeros_like(self.commit_lens[:batch])

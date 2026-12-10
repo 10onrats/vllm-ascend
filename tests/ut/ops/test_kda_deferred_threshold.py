@@ -456,6 +456,36 @@ def test_batch_threshold_selects_mode():
     print("[PASS] the batch threshold picks the commit mode")
 
 
+def test_long_rows_fold_immediately():
+    """Rows that accepted more than the per-row bound keep the commit path:
+    the fused verify's fold costs more per token than the commit kernel's, so
+    deferring a long row would cost more than the state reload it saves."""
+    ctx, _ = _make_context()
+    state_indices = torch.tensor([1, 2], dtype=torch.int32, device=DEVICE)
+    request_indices = torch.tensor([0, 1], dtype=torch.int32, device=DEVICE)
+    qsl = torch.tensor([0, SPEC_QUERY_LEN, 2 * SPEC_QUERY_LEN], dtype=torch.int32, device=DEVICE)
+    accepted = torch.tensor([SPEC_QUERY_LEN, 1], dtype=torch.int32, device=DEVICE)
+
+    saved = recoverssm._DEFERRED_MAX_COMMIT_LEN
+    recoverssm._DEFERRED_MAX_COMMIT_LEN = 1
+    try:
+        ctx.stage_replay(2, request_indices, state_indices, None)
+        with _deferred_mode(True):
+            ctx.commit(
+                num_accepted_tokens=accepted,
+                state_indices=state_indices,
+                query_start_loc=qsl,
+                request_indices=request_indices,
+            )
+    finally:
+        recoverssm._DEFERRED_MAX_COMMIT_LEN = saved
+
+    # The short row deferred into the next verify; the long row folded now.
+    assert ctx.replay_pending[:2].tolist() == [0, 1]
+    assert ctx.commit_lens[:2].tolist() == [SPEC_QUERY_LEN, 0]
+    print("[PASS] long rows fold immediately instead of deferring")
+
+
 def test_stage_replay_resets_the_row_tail():
     """Batch rows padded past this step's spec rows must stage no record
     slot: the verify grid still covers them, and a stale slot would fold a
