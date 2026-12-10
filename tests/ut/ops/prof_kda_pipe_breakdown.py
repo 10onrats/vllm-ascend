@@ -343,8 +343,10 @@ def profile_case(args: argparse.Namespace, shape: tuple, pattern: str, label: st
     saved_threshold = recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD
     if forced_deferred:
         recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD = 0
-        case.context.replay_pending.zero_()
-        case.context.commit_lens[: case.batch].copy_(case.counts)
+        # The warmup's last commit left this step's acceptance in
+        # replay_pending; stage() turns it into the replay lens. Clearing the
+        # pending counts here would stage an empty replay, which gates the
+        # commit without folding anything and reports a fake saving.
         case.stage()
     known = _metric_csvs(TRACE_ROOT)
     try:
