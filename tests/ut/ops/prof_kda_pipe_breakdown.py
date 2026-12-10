@@ -328,28 +328,22 @@ def _aggregate(paths: list) -> tuple[dict, tuple]:
 def profile_case(args: argparse.Namespace, shape: tuple, pattern: str, label: str):
     """One profile session for one path; rows belong to it alone."""
     case = build_case(shape, pattern, label)
-    deadline = time.perf_counter() + args.settle
-    while time.perf_counter() < deadline:
-        case.step()
-    torch.npu.synchronize()
-    if not all(torch.isfinite(output).all().item() for output in case.outputs):
-        raise RuntimeError(f"non-finite verify output for {shape} {pattern} ({label})")
-    # Force the requested path for the whole window. The deferred side is
-    # pinned below the batch threshold and staged before every verify and
-    # commit; commit() clears replay_staged, so a single stage would let
-    # every later round fall back to the stock path. The immediate side is
-    # never staged, so its commit folds in full.
+    # Force the requested path for the whole session, warmup included: with
+    # a batch below the threshold the warmup commits would never defer, so
+    # replay_pending would stay empty and the profiled verifies would fold
+    # nothing while the commit is gated off - a saving nobody pays for.
     forced_deferred = label == "deferred"
     saved_threshold = recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD
     if forced_deferred:
         recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD = 0
-        # The warmup's last commit left this step's acceptance in
-        # replay_pending; stage() turns it into the replay lens. Clearing the
-        # pending counts here would stage an empty replay, which gates the
-        # commit without folding anything and reports a fake saving.
-        case.stage()
-    known = _metric_csvs(TRACE_ROOT)
     try:
+        deadline = time.perf_counter() + args.settle
+        while time.perf_counter() < deadline:
+            case.step()
+        torch.npu.synchronize()
+        if not all(torch.isfinite(output).all().item() for output in case.outputs):
+            raise RuntimeError(f"non-finite verify output for {shape} {pattern} ({label})")
+        known = _metric_csvs(TRACE_ROOT)
         with profile(
             activities=[ProfilerActivity.NPU],
             on_trace_ready=tensorboard_trace_handler(TRACE_ROOT),
@@ -358,6 +352,9 @@ def profile_case(args: argparse.Namespace, shape: tuple, pattern: str, label: st
             for _ in range(args.executions):
                 case.reset_state()
                 if forced_deferred:
+                    # Stage every round: commit() clears replay_staged, so
+                    # staging once would let later rounds fall back to the
+                    # stock path.
                     case.stage()
                 case.launch_verify()
                 case.commit()
