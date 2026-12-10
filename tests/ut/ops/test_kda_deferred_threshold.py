@@ -71,21 +71,21 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton  #
 init_device_properties_triton()
 
 
-def _records(capacity, heads, spec_q, key_dim, value_dim, device, g, decay):
+def _records(capacity, heads, spec_q, key_dim, value_dim, device, g):
     correction = torch.randn(
         capacity, heads, spec_q, value_dim, device=device, generator=g, dtype=torch.float32
     )
     kg_cache = torch.randn(
         capacity, heads, spec_q, 2 * key_dim, device=device, generator=g, dtype=DTYPE
     )
-    decay_records = normalized_key = None
-    if decay:
-        decay_records = (
-            torch.rand(capacity, heads, spec_q, key_dim, device=device, generator=g) * 0.9 + 0.1
-        ).to(torch.bfloat16)
-        normalized_key = torch.randn(
-            capacity, heads, spec_q, key_dim, device=device, generator=g, dtype=torch.bfloat16
-        )
+    # The commit path reads only these records: the operator contract makes
+    # the decay and normalized-key caches mandatory on every layer.
+    decay_records = (
+        torch.rand(capacity, heads, spec_q, key_dim, device=device, generator=g) * 0.9 + 0.1
+    ).to(torch.bfloat16)
+    normalized_key = torch.randn(
+        capacity, heads, spec_q, key_dim, device=device, generator=g, dtype=torch.bfloat16
+    )
     return SimpleNamespace(
         correction=correction,
         key_gate=kg_cache,
@@ -95,7 +95,7 @@ def _records(capacity, heads, spec_q, key_dim, value_dim, device, g, decay):
 
 
 def _make_layer(heads=HEADS, key_dim=KEY_DIM, value_dim=VALUE_DIM, spec_q=SPEC_QUERY_LEN,
-                blocks=NUM_BLOCKS, records=8, seed=0, decay=True):
+                blocks=NUM_BLOCKS, records=8, seed=0):
     g = torch.Generator(device=DEVICE).manual_seed(seed)
 
     def randn(*shape, dtype=DTYPE):
@@ -109,7 +109,7 @@ def _make_layer(heads=HEADS, key_dim=KEY_DIM, value_dim=VALUE_DIM, spec_q=SPEC_Q
     checkpoint = randn(blocks, heads, value_dim, key_dim, dtype=torch.float32) * 0.1
     return SimpleNamespace(
         kv_cache=(conv_state, checkpoint),
-        recoverssm_records=_records(records, heads, spec_q, key_dim, value_dim, DEVICE, g, decay),
+        recoverssm_records=_records(records, heads, spec_q, key_dim, value_dim, DEVICE, g),
         A_log=randn(heads) * 0.5,
         dt_bias=randn(heads * value_dim) * 0.5,
         local_num_heads=heads,
@@ -118,8 +118,8 @@ def _make_layer(heads=HEADS, key_dim=KEY_DIM, value_dim=VALUE_DIM, spec_q=SPEC_Q
     )
 
 
-def _make_context(seed=400, decay=True):
-    layer = _make_layer(seed=seed, decay=decay)
+def _make_context(seed=400):
+    layer = _make_layer(seed=seed)
     ctx = KDARecoverSSMCommitContext.create(
         [layer], spec_query_len=SPEC_QUERY_LEN, max_num_reqs=MAX_REQS, backend="triton"
     )
@@ -184,7 +184,7 @@ def _accepteds_slot_buffer(pattern, slots):
     return buffer
 
 
-def _run_pipeline(modes, accepted_per_step, decay=True):
+def _run_pipeline(modes, accepted_per_step):
     """Run `len(modes)` steps with the requested per-step deferral mode and
     return both pipelines' contexts, outputs and layers. Both follow the
     serving order (verify the window, then fold its acceptance) on identical
@@ -197,8 +197,8 @@ def _run_pipeline(modes, accepted_per_step, decay=True):
     # Non-identity slots: batch row 0 owns slot 2, row 1 owns slot 0.
     request_indices = torch.tensor([2, 0], dtype=torch.int32, device=DEVICE)
     qsl = torch.tensor([0, SPEC_QUERY_LEN, 2 * SPEC_QUERY_LEN], dtype=torch.int32, device=DEVICE)
-    ctx, layer = _make_context(seed=400, decay=decay)
-    ctx_ref, layer_ref = _make_context(seed=400, decay=decay)
+    ctx, layer = _make_context(seed=400)
+    ctx_ref, layer_ref = _make_context(seed=400)
 
     outs, outs_ref = [], []
     for step, deferred in enumerate(modes):
@@ -238,15 +238,13 @@ def _accepteds(patterns):
     return [torch.tensor(p, dtype=torch.int32, device=DEVICE) for p in patterns]
 
 
-@pytest.mark.parametrize("decay", [False, True])
-def test_deferred_steady_matches_stock(decay):
+def test_deferred_steady_matches_stock():
     """A low-acceptance stretch defers every step (the pending lens folds
     inside the next verify) and still matches the stock pipeline; the final
     immediate step is the hybrid that catches the last pending lens up."""
     ctx, ctx_ref, layer, layer_ref, outs, outs_ref = _run_pipeline(
         modes=[True, True, True, False],
         accepted_per_step=_accepteds([[2, 1], [3, 2], [1, 1], [2, 2]]),
-        decay=decay,
     )
     for step, (out, out_ref) in enumerate(zip(outs, outs_ref)):
         torch.testing.assert_close(out.double().cpu(), out_ref.double().cpu(), rtol=1e-3, atol=1e-3)
