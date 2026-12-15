@@ -109,6 +109,9 @@ SHAPES = (
 LOWER_BOUND = -5.0
 # Recorded serving page strides for the H32/H64 checkpoint pools.
 SERVING_PAGE_STRIDE = {32: 625152, 64: 1250304}
+# Both recorded pools scale linearly per head, so any head count can use the
+# serving page layout instead of falling back to contiguous pages.
+SERVING_PAGE_STRIDE_PER_HEAD = 19536
 # The wrapper functions the commit context calls; their kernels live in the
 # mamba modules, so the plan/conv are no-op'd by patching these entry points.
 PLAN_KERNELS = ("prepare_commit_plan", "compact_conv_state")
@@ -239,7 +242,7 @@ def build_case(shape: tuple, pattern: str, label: str) -> Case:
         raise ValueError("the table only covers square K/V heads")
     device, dtype = "npu", torch.bfloat16
     slots = batch + 2
-    page_stride = SERVING_PAGE_STRIDE.get(heads)
+    page_stride = SERVING_PAGE_STRIDE.get(heads) or heads * SERVING_PAGE_STRIDE_PER_HEAD
     wide_stride = None if page_stride is None else 2 * page_stride
     torch.manual_seed(20261126 + num_layers)
 
