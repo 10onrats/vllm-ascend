@@ -118,10 +118,13 @@ def _kda_chunked_verify_fused_kernel(
         weighted_key = key * prefix
         weighted_query = query * prefix
 
-        # The triangular coefficients never materialize as [T, T] matrices:
-        # each solve step reduces one source row against the weighted vectors
-        # instead, which avoids the [T, T, D] broadcast of the staged path.
+        # [source, target] triangular coefficients, kept in registers instead of
+        # the staged buffer. The key coefficient carries the target's beta.
         source = key * tl.exp(-log_prefix)
+        key_pair = tl.sum(source[:, None, :] * weighted_key[None, :, :], axis=2)
+        query_pair = tl.sum(source[:, None, :] * weighted_query[None, :, :], axis=2)
+        key_pair = tl.where((t[:, None] < t[None, :]) & valid[None, :], key_pair * rates[None, :], 0.0)
+        query_pair = tl.where((t[:, None] <= t[None, :]) & valid[None, :], query_pair, 0.0)
 
         # Two BF16 halves per weighted vector keep the Cube operand at 16-bit;
         # the solve adds them back in FP32.
@@ -133,24 +136,12 @@ def _kda_chunked_verify_fused_kernel(
         # 2 * T = 16; a single [T, D] operand is below the Cube minimum.
         packed_key = tl.reshape(tl.permute(tl.join(high_key, low_key), (2, 0, 1)), (2 * T, D))
         packed_query = tl.reshape(tl.permute(tl.join(high_query, low_query), (2, 0, 1)), (2 * T, D))
-        # Key and query share one Cube call: stack their packed tiles along
-        # rows so one [4 * T, D] operand covers both, doubling the Cube M
-        # dimension instead of paying two small dots.
-        packed = tl.reshape(tl.permute(tl.join(packed_key, packed_query), (2, 0, 1)), (4 * T, D))
-        projected = tl.dot(packed, right, out_dtype=tl.float32)
-        # Rows are [key_hi, key_lo, query_hi, query_lo]. Split the key/query
-        # pair with a reshape to [2, 2T, D] and reduce each half over hi/lo.
-        # Triton cannot index a tensor axis, so fold the pair axis with the
-        # hi/lo axis and use a where-select on the flattened row parity.
-        folded = tl.reshape(projected, (2, 2, T, D))
-        # axis 0: key/query, axis 1: hi/lo. Sum hi+lo first, then separate the
-        # key and query halves by their position in the 2T rows.
-        summed = tl.sum(folded, axis=1)
-        # summed is [2, T, D]; pick key = summed[0], query = summed[1] without
-        # tensor indexing by reducing a one-hot select over the first axis.
-        pair = tl.arange(0, 2)[:, None, None]
-        key_base = tl.sum(tl.where(pair == 0, summed, 0.0), axis=0)
-        query_base = tl.sum(tl.where(pair == 1, summed, 0.0), axis=0)
+        projected_key = tl.dot(packed_key, right, out_dtype=tl.float32)
+        projected_query = tl.dot(packed_query, right, out_dtype=tl.float32)
+        # Undo the row stacking and add the two halves to restore the FP32
+        # weighted vectors.
+        key_base = tl.sum(tl.reshape(projected_key, (2, T, D)), axis=0)
+        query_base = tl.sum(tl.reshape(projected_query, (2, T, D)), axis=0)
 
         residual = (tl.load(value_ptr + tokens[:, None] * stride_v + feature, valid[:, None], 0).to(tl.float32) - key_base) * rates[:, None]
         result = query_base
@@ -158,14 +149,10 @@ def _kda_chunked_verify_fused_kernel(
         for s in tl.static_range(0, WINDOW):
             update = tl.sum(tl.where(t[:, None] == s, residual, 0.0), axis=0)
             saved = tl.where(t[:, None] == s, update[None, :], saved)
-            # key_pair[s, step] = source[s] . weighted_key[step]. Reduce the
-            # one source row against every target row instead of forming the
-            # whole [T, T] matrix up front.
-            source_row = tl.sum(tl.where(t[:, None] == s, source, 0.0), axis=0)
-            key_mask = (s < t) & valid
-            query_mask = (s <= t) & valid
-            a_row = tl.where(key_mask, tl.sum(weighted_key * source_row[None, :], axis=1) * rates, 0.0)
-            b_row = tl.where(query_mask, tl.sum(weighted_query * source_row[None, :], axis=1), 0.0)
+            # Row s of the triangular matrices: its nonzero columns are targets
+            # after s, so the update applies to the not-yet-solved rows.
+            a_row = tl.sum(tl.where(t[:, None] == s, key_pair, 0.0), axis=0)
+            b_row = tl.sum(tl.where(t[:, None] == s, query_pair, 0.0), axis=0)
             residual -= a_row[:, None] * update[None, :]
             result += b_row[:, None] * update[None, :]
         tl.store(output + tokens[:, None] * stride_out + feature, tl.where(live, result, 0.0), valid[:, None])
