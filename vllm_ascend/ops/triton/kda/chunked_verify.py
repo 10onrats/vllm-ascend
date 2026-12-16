@@ -60,8 +60,6 @@ def _kda_chunked_verify_fused_kernel(
     WINDOW: tl.constexpr,
     T: tl.constexpr,
     P: tl.constexpr,
-    ITEMS: tl.constexpr,
-    NUM_ITEMS: tl.constexpr,
     LOWER: tl.constexpr,
     NULL_PAGE: tl.constexpr,
 ):
@@ -72,109 +70,104 @@ def _kda_chunked_verify_fused_kernel(
     probes and the projected tile in registers trades that overlap for one
     launch and no intermediate traffic.
     """
-    first_item = tl.program_id(0) * ITEMS
-    for item_offset in tl.static_range(0, ITEMS):
-        item = first_item + item_offset
-        # A trailing program's last items may exceed the grid; mask them by
-        # clamping the row index and clearing ``live``, because Triton does
-        # not support ``continue``.
-        in_grid = item < NUM_ITEMS
-        batch = tl.where(in_grid, item // H, 0)
-        head = item % H
-        live = in_grid & (tl.load(pages + batch * stride_pages) > NULL_PAGE)
-        page_id = tl.load(pages + batch * stride_pages).to(tl.int64)
-        # Page zero carries the load; invalid rows are masked at the stores.
-        page = tl.where(page_id > NULL_PAGE, page_id, 0)
-        t = tl.arange(0, T)
-        d = tl.arange(0, D)
-        start = tl.load(offsets + batch * stride_offsets).to(tl.int32)
-        end = tl.load(offsets + (batch + 1) * stride_offsets).to(tl.int32)
-        tokens = start + t
-        valid = (tokens < end) & (t < WINDOW)
-        feature = head * D + d[None, :]
-        # Start the checkpoint read before the vector work so MTE2 overlaps the
-        # q/k/gate normalization instead of stalling after the coefficients.
-        state_base = state + page * stride_state_page + head * stride_state_head
-        right = tl.load(state_base + d[None, :] * stride_state_v + d[:, None] * stride_state_k)
-        query = tl.load(query_ptr + tokens[:, None] * stride_q + feature, valid[:, None], 0).to(tl.float32)
-        key = tl.load(key_ptr + tokens[:, None] * stride_k + feature, valid[:, None], 0).to(tl.float32)
-        gate = tl.load(gate_ptr + tokens[:, None] * stride_gate + feature, valid[:, None], 0).to(tl.float32)
-        beta = tl.load(beta_ptr + tokens * stride_beta + head, valid, 0).to(tl.float32)
-        rates = tl.sigmoid(beta)
+    item = tl.program_id(0)
+    batch = item // H
+    head = item % H
+    live = tl.load(pages + batch * stride_pages) > NULL_PAGE
+    page_id = tl.load(pages + batch * stride_pages).to(tl.int64)
+    page_id = tl.load(pages + batch * stride_pages).to(tl.int64)
+    # Page zero carries the load; invalid rows are masked at the stores.
+    page = tl.where(page_id > NULL_PAGE, page_id, 0)
+    t = tl.arange(0, T)
+    d = tl.arange(0, D)
+    start = tl.load(offsets + batch * stride_offsets).to(tl.int32)
+    end = tl.load(offsets + (batch + 1) * stride_offsets).to(tl.int32)
+    tokens = start + t
+    valid = (tokens < end) & (t < WINDOW)
+    feature = head * D + d[None, :]
+    # Start the checkpoint read before the vector work so MTE2 overlaps the
+    # q/k/gate normalization instead of stalling after the coefficients.
+    state_base = state + page * stride_state_page + head * stride_state_head
+    right = tl.load(state_base + d[None, :] * stride_state_v + d[:, None] * stride_state_k)
+    query = tl.load(query_ptr + tokens[:, None] * stride_q + feature, valid[:, None], 0).to(tl.float32)
+    key = tl.load(key_ptr + tokens[:, None] * stride_k + feature, valid[:, None], 0).to(tl.float32)
+    gate = tl.load(gate_ptr + tokens[:, None] * stride_gate + feature, valid[:, None], 0).to(tl.float32)
+    beta = tl.load(beta_ptr + tokens * stride_beta + head, valid, 0).to(tl.float32)
+    rates = tl.sigmoid(beta)
 
-        q_sq = tl.sum(query * query, axis=1)
-        k_sq = tl.sum(key * key, axis=1)
-        query *= tl.rsqrt(tl.where(q_sq > 0.0, q_sq, 1.0))[:, None] * (D**-0.5)
-        key *= tl.rsqrt(tl.where(k_sq > 0.0, k_sq, 1.0))[:, None]
-        a = tl.exp(tl.load(a_log + head))
-        bias_row = tl.load(bias + head * D + d)
-        log_decay = LOWER * tl.sigmoid((gate + bias_row[None, :]) * a)
-        record_mask = valid[:, None] & live
-        cache_offset = (item * WINDOW + t[:, None]) * D + d[None, :]
-        tl.store(decay_cache + cache_offset, tl.exp(log_decay), record_mask)
-        tl.store(normalized_key_cache + cache_offset, key, record_mask)
-        log_prefix = tl.cumsum(tl.where(valid[:, None], log_decay, 0.0), axis=0)
-        prefix = tl.exp(log_prefix)
-        weighted_key = key * prefix
-        weighted_query = query * prefix
+    q_sq = tl.sum(query * query, axis=1)
+    k_sq = tl.sum(key * key, axis=1)
+    query *= tl.rsqrt(tl.where(q_sq > 0.0, q_sq, 1.0))[:, None] * (D**-0.5)
+    key *= tl.rsqrt(tl.where(k_sq > 0.0, k_sq, 1.0))[:, None]
+    a = tl.exp(tl.load(a_log + head))
+    bias_row = tl.load(bias + head * D + d)
+    log_decay = LOWER * tl.sigmoid((gate + bias_row[None, :]) * a)
+    record_mask = valid[:, None] & live
+    cache_offset = (item * WINDOW + t[:, None]) * D + d[None, :]
+    tl.store(decay_cache + cache_offset, tl.exp(log_decay), record_mask)
+    tl.store(normalized_key_cache + cache_offset, key, record_mask)
+    log_prefix = tl.cumsum(tl.where(valid[:, None], log_decay, 0.0), axis=0)
+    prefix = tl.exp(log_prefix)
+    weighted_key = key * prefix
+    weighted_query = query * prefix
 
-        # The triangular coefficients never materialize as [T, T] matrices:
-        # each solve step reduces one source row against the weighted vectors
-        # instead, which avoids the [T, T, D] broadcast of the staged path.
-        source = key * tl.exp(-log_prefix)
+    # The triangular coefficients never materialize as [T, T] matrices:
+    # each solve step reduces one source row against the weighted vectors
+    # instead, which avoids the [T, T, D] broadcast of the staged path.
+    source = key * tl.exp(-log_prefix)
 
-        # Two BF16 halves per weighted vector keep the Cube operand at 16-bit;
-        # the solve adds them back in FP32.
-        high_key = weighted_key.to(tl.bfloat16)
-        high_query = weighted_query.to(tl.bfloat16)
-        low_key = (weighted_key - high_key.to(tl.float32)).to(tl.bfloat16)
-        low_query = (weighted_query - high_query.to(tl.float32)).to(tl.bfloat16)
-        # Stack the hi/lo halves along rows so the Cube M dimension reaches
-        # 2 * T = 16; a single [T, D] operand is below the Cube minimum.
-        packed_key = tl.reshape(tl.permute(tl.join(high_key, low_key), (2, 0, 1)), (2 * T, D))
-        packed_query = tl.reshape(tl.permute(tl.join(high_query, low_query), (2, 0, 1)), (2 * T, D))
-        # Key and query share one Cube call: stack their packed tiles along
-        # rows so one [4 * T, D] operand covers both, doubling the Cube M
-        # dimension instead of paying two small dots.
-        packed = tl.reshape(tl.permute(tl.join(packed_key, packed_query), (2, 0, 1)), (4 * T, D))
-        projected = tl.dot(packed, right, out_dtype=tl.float32)
-        # Rows are [key_hi, key_lo, query_hi, query_lo]. Split the key/query
-        # pair with a reshape to [2, 2T, D] and reduce each half over hi/lo.
-        # Triton cannot index a tensor axis, so fold the pair axis with the
-        # hi/lo axis and use a where-select on the flattened row parity.
-        folded = tl.reshape(projected, (2, 2, T, D))
-        # axis 0: key/query, axis 1: hi/lo. Sum hi+lo first, then separate the
-        # key and query halves by their position in the 2T rows.
-        summed = tl.sum(folded, axis=1)
-        # summed is [2, T, D]; pick key = summed[0], query = summed[1] without
-        # tensor indexing by reducing a one-hot select over the first axis.
-        pair = tl.arange(0, 2)[:, None, None]
-        key_base = tl.sum(tl.where(pair == 0, summed, 0.0), axis=0)
-        query_base = tl.sum(tl.where(pair == 1, summed, 0.0), axis=0)
+    # Two BF16 halves per weighted vector keep the Cube operand at 16-bit;
+    # the solve adds them back in FP32.
+    high_key = weighted_key.to(tl.bfloat16)
+    high_query = weighted_query.to(tl.bfloat16)
+    low_key = (weighted_key - high_key.to(tl.float32)).to(tl.bfloat16)
+    low_query = (weighted_query - high_query.to(tl.float32)).to(tl.bfloat16)
+    # Stack the hi/lo halves along rows so the Cube M dimension reaches
+    # 2 * T = 16; a single [T, D] operand is below the Cube minimum.
+    packed_key = tl.reshape(tl.permute(tl.join(high_key, low_key), (2, 0, 1)), (2 * T, D))
+    packed_query = tl.reshape(tl.permute(tl.join(high_query, low_query), (2, 0, 1)), (2 * T, D))
+    # Key and query share one Cube call: stack their packed tiles along
+    # rows so one [4 * T, D] operand covers both, doubling the Cube M
+    # dimension instead of paying two small dots.
+    packed = tl.reshape(tl.permute(tl.join(packed_key, packed_query), (2, 0, 1)), (4 * T, D))
+    projected = tl.dot(packed, right, out_dtype=tl.float32)
+    # Rows are [key_hi, key_lo, query_hi, query_lo]. Split the key/query
+    # pair with a reshape to [2, 2T, D] and reduce each half over hi/lo.
+    # Triton cannot index a tensor axis, so fold the pair axis with the
+    # hi/lo axis and use a where-select on the flattened row parity.
+    folded = tl.reshape(projected, (2, 2, T, D))
+    # axis 0: key/query, axis 1: hi/lo. Sum hi+lo first, then separate the
+    # key and query halves by their position in the 2T rows.
+    summed = tl.sum(folded, axis=1)
+    # summed is [2, T, D]; pick key = summed[0], query = summed[1] without
+    # tensor indexing by reducing a one-hot select over the first axis.
+    pair = tl.arange(0, 2)[:, None, None]
+    key_base = tl.sum(tl.where(pair == 0, summed, 0.0), axis=0)
+    query_base = tl.sum(tl.where(pair == 1, summed, 0.0), axis=0)
 
-        residual = (tl.load(value_ptr + tokens[:, None] * stride_v + feature, valid[:, None], 0).to(tl.float32) - key_base) * rates[:, None]
-        result = query_base
-        saved = tl.full((T, D), 0.0, tl.float32)
-        for s in tl.static_range(0, WINDOW):
-            update = tl.sum(tl.where(t[:, None] == s, residual, 0.0), axis=0)
-            saved = tl.where(t[:, None] == s, update[None, :], saved)
-            # key_pair[s, step] = source[s] . weighted_key[step]. Reduce the
-            # one source row against every target row instead of forming the
-            # whole [T, T] matrix up front.
-            source_row = tl.sum(tl.where(t[:, None] == s, source, 0.0), axis=0)
-            key_mask = (s < t) & valid
-            query_mask = (s <= t) & valid
-            a_row = tl.where(key_mask, tl.sum(weighted_key * source_row[None, :], axis=1) * rates, 0.0)
-            b_row = tl.where(query_mask, tl.sum(weighted_query * source_row[None, :], axis=1), 0.0)
-            residual -= a_row[:, None] * update[None, :]
-            result += b_row[:, None] * update[None, :]
-        tl.store(output + tokens[:, None] * stride_out + feature, tl.where(live, result, 0.0), valid[:, None])
-        valid = valid & live
-        corr = correction + batch * stride_cb + head * stride_ch + t[:, None] * stride_ct
-        tl.store(corr + d[None, :] * stride_cv, saved, valid[:, None])
-        key_rows = tl.load(key_ptr + tokens[:, None] * stride_k + feature, valid[:, None], 0)
-        record = records + batch * stride_rb + head * stride_rh + t[:, None] * stride_rt
-        tl.store(record + d[None, :] * stride_rk, key_rows, valid[:, None])
+    residual = (tl.load(value_ptr + tokens[:, None] * stride_v + feature, valid[:, None], 0).to(tl.float32) - key_base) * rates[:, None]
+    result = query_base
+    saved = tl.full((T, D), 0.0, tl.float32)
+    for s in tl.static_range(0, WINDOW):
+        update = tl.sum(tl.where(t[:, None] == s, residual, 0.0), axis=0)
+        saved = tl.where(t[:, None] == s, update[None, :], saved)
+        # key_pair[s, step] = source[s] . weighted_key[step]. Reduce the
+        # one source row against every target row instead of forming the
+        # whole [T, T] matrix up front.
+        source_row = tl.sum(tl.where(t[:, None] == s, source, 0.0), axis=0)
+        key_mask = (s < t) & valid
+        query_mask = (s <= t) & valid
+        a_row = tl.where(key_mask, tl.sum(weighted_key * source_row[None, :], axis=1) * rates, 0.0)
+        b_row = tl.where(query_mask, tl.sum(weighted_query * source_row[None, :], axis=1), 0.0)
+        residual -= a_row[:, None] * update[None, :]
+        result += b_row[:, None] * update[None, :]
+    tl.store(output + tokens[:, None] * stride_out + feature, tl.where(live, result, 0.0), valid[:, None])
+    valid = valid & live
+    corr = correction + batch * stride_cb + head * stride_ch + t[:, None] * stride_ct
+    tl.store(corr + d[None, :] * stride_cv, saved, valid[:, None])
+    key_rows = tl.load(key_ptr + tokens[:, None] * stride_k + feature, valid[:, None], 0)
+    record = records + batch * stride_rb + head * stride_rh + t[:, None] * stride_rt
+    tl.store(record + d[None, :] * stride_rk, key_rows, valid[:, None])
 
 
 def _supports_request_grid(batch: int, heads: int, window: int) -> bool:
@@ -447,10 +440,9 @@ def launch_kda_chunked_verify(
     decay_cache: torch.Tensor,
     normalized_key_cache: torch.Tensor,
     fused: bool = True,
-    items_per_program: int = 1,
 ) -> None:
     items = batch * workspace.heads
-    grid = (triton.cdiv(items, items_per_program),)
+    grid = (items,)
     heads = workspace.heads
     dim = CHUNKED_VERIFY_HEAD_DIM
     if fused:
@@ -486,8 +478,6 @@ def launch_kda_chunked_verify(
             window,
             _TOKEN_TILE,
             _PROBE_WIDTH,
-            items_per_program,
-            items,
             lower_bound,
             NULL_BLOCK_ID,
         )
