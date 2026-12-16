@@ -63,8 +63,10 @@ def main():
     parser.add_argument("--warmup", type=int, default=DEFAULT_WARMUP)
     parser.add_argument("--iters", type=int, default=DEFAULT_ITERS)
     args = parser.parse_args()
-    device = torch.device("npu")
-    torch.npu.set_device(device)
+    # GLMParallelVerify compares tensor.device against the owner device, and
+    # torch.device("npu") without an index never equals a tensor's "npu:0".
+    torch.npu.set_device(0)
+    device = torch.device("npu", 0)
     init_workspace_manager(device)
 
     print(" batch/heads/window   tilelang us   triton us   speedup   triton path")
@@ -133,7 +135,11 @@ def main():
         tilelang_us = _bench(run_tilelang, args.warmup, args.iters)
         triton_us = _bench(run_triton, args.warmup, args.iters)
         if tilelang_calls != args.warmup + args.iters:
-            raise SystemExit(f"case {case}: TileLang path rejected the inputs, check GLMParallelVerify._eligible")
+            raise SystemExit(
+                f"case {case}: TileLang path rejected the inputs "
+                f"(owner device {owner.device}, q device {q.device}, layout {owner.layout(checkpoint)}); "
+                "check GLMParallelVerify._eligible"
+            )
         speedup = (triton_us - tilelang_us) / triton_us * 100
         path = "staged" if staged else "recurrent"
         print(
