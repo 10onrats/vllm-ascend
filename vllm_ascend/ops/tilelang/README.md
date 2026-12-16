@@ -36,5 +36,3 @@ and documentation examples and links together.
 | [candidate_block_max.py](candidate_block_max.py) | DeepSeek V4.1 C1 indexer | [Candidate block scores](docs/candidate_block_max.md) |
 | [candidate_compact_lengths.py](candidate_compact_lengths.py) | DeepSeek V4.1 C1 indexer | [Visible token counts](docs/candidate_compact_lengths.md) |
 | [restore_candidate_indices.py](restore_candidate_indices.py) | DeepSeek V4.1 C1 indexer | [Logical token indices](docs/restore_candidate_indices.md) |
-| [kimi/kda_recoverssm.py](kimi/kda_recoverssm.py) | Kimi KDA RecoverSSM | [KDA RecoverSSM Verify](docs/kda_recoverssm.md) |
-| [glm/kda_chunked_verify.py](glm/kda_chunked_verify.py) | GLM KDA RecoverSSM | [KDA Chunked Verify](docs/kda_chunked_verify.md) |
