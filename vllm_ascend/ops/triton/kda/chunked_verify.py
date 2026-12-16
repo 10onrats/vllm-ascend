@@ -61,7 +61,6 @@ def _kda_chunked_verify_fused_kernel(
     T: tl.constexpr,
     P: tl.constexpr,
     ITEMS: tl.constexpr,
-    NUM_ITEMS: tl.constexpr,
     LOWER: tl.constexpr,
     NULL_PAGE: tl.constexpr,
 ):
@@ -75,13 +74,11 @@ def _kda_chunked_verify_fused_kernel(
     first_item = tl.program_id(0) * ITEMS
     for item_offset in tl.static_range(0, ITEMS):
         item = first_item + item_offset
-        # A trailing program's last items may exceed the grid; mask them by
-        # clamping the row index and clearing ``live``, because Triton does
-        # not support ``continue``.
-        in_grid = item < NUM_ITEMS
-        batch = tl.where(in_grid, item // H, 0)
+        if item >= tl.num_programs(0) * ITEMS:
+            continue
+        batch = item // H
         head = item % H
-        live = in_grid & (tl.load(pages + batch * stride_pages) > NULL_PAGE)
+        live = tl.load(pages + batch * stride_pages) > NULL_PAGE
         page_id = tl.load(pages + batch * stride_pages).to(tl.int64)
         # Page zero carries the load; invalid rows are masked at the stores.
         page = tl.where(page_id > NULL_PAGE, page_id, 0)
@@ -474,7 +471,6 @@ def launch_kda_chunked_verify(
             _TOKEN_TILE,
             _PROBE_WIDTH,
             items_per_program,
-            items,
             lower_bound,
             NULL_BLOCK_ID,
         )
