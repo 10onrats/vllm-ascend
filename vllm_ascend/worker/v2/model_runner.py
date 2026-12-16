@@ -467,7 +467,7 @@ class NPUModelRunner(GPUModelRunner):
                 if getattr(layer, "_requires_glm_kda_verify", False)
             ]
             if glm_layers:
-                from vllm_ascend.ops.tilelang.glm.kda_chunked_verify import prepare_glm_kda_verify
+                from vllm_ascend.ops.tilelang.kda_chunked_verify import prepare_glm_kda_verify
 
                 # Reserve GLM Verify scratch before activation profiling.
                 before_verify = torch.npu.memory_allocated(self.device)
@@ -714,7 +714,7 @@ class NPUModelRunner(GPUModelRunner):
                     layers, warmup=registry is not None and getattr(kernel_config, "enable_jit_warmup", True)
                 )
             if HAS_TILELANG and any(getattr(layer, "_requires_glm_kda_verify", False) for layer in layers.values()):
-                from vllm_ascend.ops.tilelang.glm.kda_chunked_verify import register_glm_kda_verify
+                from vllm_ascend.ops.tilelang.kda_chunked_verify import register_glm_kda_verify
 
                 register_glm_kda_verify(
                     layers, warmup=registry is not None and getattr(kernel_config, "enable_jit_warmup", True)
