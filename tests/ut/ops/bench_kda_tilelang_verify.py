@@ -8,15 +8,24 @@ Run on one Ascend 950 NPU:
 """
 
 import argparse
+import sys
 import time
+from importlib.util import find_spec
+from pathlib import Path
 
-import torch
-import torch_npu  # noqa: F401
-from vllm.v1.worker.workspace import init_workspace_manager
+# tests/ut/ops/tilelang is the TileLang unit-test package. Running this file
+# from tests/ut/ops puts that directory first on sys.path, where the test
+# package shadows the real tilelang installation.
+_SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path[:] = [entry for entry in sys.path if entry and Path(entry).resolve() != _SCRIPT_DIR]
 
-from vllm_ascend.ops.tilelang.kda_chunked_verify import GLMParallelVerify
-from vllm_ascend.ops.triton.kda import recoverssm
-from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
+import torch  # noqa: E402
+import torch_npu  # noqa: E402, F401
+from vllm.v1.worker.workspace import init_workspace_manager  # noqa: E402
+
+from vllm_ascend.ops.tilelang.kda_chunked_verify import GLMParallelVerify  # noqa: E402
+from vllm_ascend.ops.triton.kda import recoverssm  # noqa: E402
+from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace  # noqa: E402
 
 DIM = 128
 LOWER_BOUND = -5.0
@@ -63,6 +72,8 @@ def main():
     parser.add_argument("--warmup", type=int, default=DEFAULT_WARMUP)
     parser.add_argument("--iters", type=int, default=DEFAULT_ITERS)
     args = parser.parse_args()
+    if find_spec("tilelang.ascend") is None:
+        raise SystemExit("tilelang.ascend is not importable; check the TileLang Ascend installation")
     # GLMParallelVerify compares tensor.device against the owner device, and
     # torch.device("npu") without an index never equals a tensor's "npu:0".
     torch.npu.set_device(0)
