@@ -156,8 +156,8 @@ class GLMParallelVerify:
         shape = (self.cube_cores * VERIFY_SUBCORES, VERIFY_SLOTS, PROBE_ROWS, HEAD_DIM)
 
         def allocate():
-            probes = torch.empty(shape, dtype=torch.float32, device=self.device)
-            return probes, torch.empty_like(probes)
+            probes = torch.empty(shape, dtype=torch.bfloat16, device=self.device)
+            return probes, torch.empty(shape, dtype=torch.float32, device=self.device)
 
         return current_workspace_manager().get_persistent_resource(
             ("ascend_glm_kda_verify", self.device, self.cube_cores), allocate
@@ -894,7 +894,7 @@ def _make_glm_chunked_verify_kernel(
         normalized_key_ptr: T.Tensor((batch_size, num_heads, window_size, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
         query_start_ptr: T.Tensor((batch_size + 1,), "int32"),  # type: ignore[valid-type]
         state_indices_ptr: T.StridedTensor((batch_size,), (index_stride,), "int32"),  # type: ignore[valid-type]
-        probe_workspace_ptr: T.Tensor((actual_aic * 2, 2, PROBE_ROWS, HEAD_DIM), "float32"),  # type: ignore[valid-type]
+        probe_workspace_ptr: T.Tensor((actual_aic * 2, 2, PROBE_ROWS, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
         projection_workspace_ptr: T.Tensor((actual_aic * 2, 2, PROBE_ROWS, HEAD_DIM), "float32"),  # type: ignore[valid-type]
         lower_bound: T.float32,
         null_block_id: T.int32,
@@ -902,8 +902,8 @@ def _make_glm_chunked_verify_kernel(
         with T.Kernel(actual_aic) as cube_id:
             # Four L1 checkpoints prefetch two pairs ahead; two slots carry P/Y.
             T.import_source(source)
-            P_l1_0 = T.alloc_l1((PROBE_ROWS, HEAD_DIM), "float32")
-            P_l1_1 = T.alloc_l1((PROBE_ROWS, HEAD_DIM), "float32")
+            P_l1_0 = T.alloc_l1((PROBE_ROWS, HEAD_DIM), "bfloat16")
+            P_l1_1 = T.alloc_l1((PROBE_ROWS, HEAD_DIM), "bfloat16")
             S_l1_0 = T.alloc_l1((HEAD_DIM, HEAD_DIM), "bfloat16")
             S_l1_1 = T.alloc_l1((HEAD_DIM, HEAD_DIM), "bfloat16")
             S_l1_2 = T.alloc_l1((HEAD_DIM, HEAD_DIM), "bfloat16")
@@ -937,6 +937,7 @@ def _make_glm_chunked_verify_kernel(
             g_raw = T.alloc_shared((window_size, HEAD_DIM), "float32")
             G_ub = T.alloc_shared((window_size, HEAD_DIM), "float32")
             P_ub = T.alloc_shared((PROBE_ROWS, HEAD_DIM), "float32")
+            P_ub_bf = T.alloc_shared((PROBE_ROWS, HEAD_DIM), "bfloat16")
             Y_ub = T.alloc_shared((PROBE_ROWS, HEAD_DIM), "float32")
             c_ub = T.alloc_shared((window_size, HEAD_DIM), "float32")
             o_ub = T.alloc_shared((window_size, HEAD_DIM), "float32")
@@ -1380,8 +1381,11 @@ def _make_glm_chunked_verify_kernel(
                                     T.ascend_set_flag("V_MTE2", 2)
                                 T.ascend_set_flag("V_MTE3", 1)
                                 T.ascend_wait_flag("V_MTE3", 1)
+                                _cast(P_ub_bf, P_ub, PROBE_ROWS * HEAD_DIM)
+                                T.ascend_set_flag("V_MTE3", 1)
+                                T.ascend_wait_flag("V_MTE3", 1)
                                 T.copy(
-                                    P_ub,
+                                    P_ub_bf,
                                     probe_workspace_ptr[cube_id * 2 + vector_id, cur_slot, 0:PROBE_ROWS, 0:HEAD_DIM],
                                 )
                                 T.ascend_set_flag("MTE3_V", 1)
