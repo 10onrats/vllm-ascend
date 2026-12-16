@@ -120,17 +120,18 @@ def _kda_chunked_verify_fused_kernel(
     high_query = weighted_query.to(tl.bfloat16)
     low_key = (weighted_key - high_key.to(tl.float32)).to(tl.bfloat16)
     low_query = (weighted_query - high_query.to(tl.float32)).to(tl.bfloat16)
-    # join adds a minor (hi, lo) axis; permute each pair to [2 * T, D] so the
-    # Cube operand stays two-dimensional.
+    # Stack the hi/lo halves along rows so the Cube M dimension reaches
+    # 2 * T = 16; a single [T, D] operand is below the Cube minimum.
     packed_key = tl.reshape(tl.permute(tl.join(high_key, low_key), (2, 0, 1)), (2 * T, D))
     packed_query = tl.reshape(tl.permute(tl.join(high_query, low_query), (2, 0, 1)), (2 * T, D))
     state_base = state + page * stride_state_page + head * stride_state_head
     right = tl.load(state_base + d[None, :] * stride_state_v + d[:, None] * stride_state_k)
     projected_key = tl.dot(packed_key, right, out_dtype=tl.float32)
     projected_query = tl.dot(packed_query, right, out_dtype=tl.float32)
-    # Adding the hi and lo halves restores the FP32 weighted vectors.
-    key_base = projected_key[0:T, :] + projected_key[T:2 * T, :]
-    query_base = projected_query[0:T, :] + projected_query[T:2 * T, :]
+    # Undo the row stacking and add the two halves to restore the FP32
+    # weighted vectors.
+    key_base = tl.sum(tl.reshape(projected_key, (2, T, D)), axis=0)
+    query_base = tl.sum(tl.reshape(projected_query, (2, T, D)), axis=0)
 
     residual = (tl.load(value_ptr + tokens[:, None] * stride_v + feature, valid[:, None], 0).to(tl.float32) - key_base) * rates[:, None]
     result = query_base
