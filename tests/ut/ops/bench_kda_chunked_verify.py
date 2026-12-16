@@ -61,21 +61,20 @@ def _workspace(max_requests: int, heads: int, window: int, device):
         chunked_verify.current_workspace_manager = original
 
 
-def _run(inputs, records, workspace, window: int, mode: str, items: int = 1):
+def _run(inputs, records, workspace, window: int, mode: str):
     q, k, v, gate, beta, a_log, bias, checkpoint, starts, pages = inputs
     out, correction, key_gate, decay_cache, normalized_key_cache = records
     if mode == "recurrent":
         workspace = None
-    else:
+    elif mode == "staged":
         # recoverssm imported the symbol by name; patch its binding.
         original = recoverssm.launch_kda_chunked_verify
 
-        def patched(*args, **kwargs):
-            kwargs["fused"] = mode == "fused"
-            kwargs["items_per_program"] = items
+        def staged(*args, **kwargs):
+            kwargs["fused"] = False
             return original(*args, **kwargs)
 
-        recoverssm.launch_kda_chunked_verify = patched
+        recoverssm.launch_kda_chunked_verify = staged
         try:
             recoverssm.kda_recoverssm_verify(
                 q,
@@ -100,7 +99,6 @@ def _run(inputs, records, workspace, window: int, mode: str, items: int = 1):
             return
         finally:
             recoverssm.launch_kda_chunked_verify = original
-        return
     recoverssm.kda_recoverssm_verify(
         q,
         k,
@@ -123,13 +121,13 @@ def _run(inputs, records, workspace, window: int, mode: str, items: int = 1):
     )
 
 
-def _bench(inputs, records, workspace, window: int, mode: str, iters: int, items: int = 1):
+def _bench(inputs, records, workspace, window: int, mode: str, iters: int):
     for _ in range(WARMUP):
-        _run(inputs, records, workspace, window, mode, items)
+        _run(inputs, records, workspace, window, mode)
     torch.npu.synchronize()
     start = time.perf_counter()
     for _ in range(iters):
-        _run(inputs, records, workspace, window, mode, items)
+        _run(inputs, records, workspace, window, mode)
     torch.npu.synchronize()
     return (time.perf_counter() - start) / iters * 1e6
 
@@ -138,20 +136,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cases", default="2/64/6,4/32/6,8/16/6,16/8/6,64/64/6", help="batch/heads/window triples")
     parser.add_argument("--iters", type=int, default=ITERS)
-    parser.add_argument("--items", type=int, default=1, help="items per fused program")
     args = parser.parse_args()
-    print(f"{'batch/heads/window':>20} {'items':>5} {'staged us':>10} {'fused us':>10} {'recurrent us':>13} {'fused vs staged':>16}")
+    print(f"{'batch/heads/window':>20} {'staged us':>10} {'fused us':>10} {'recurrent us':>13} {'fused vs staged':>16}")
     for case in args.cases.split(","):
         batch, heads, window = (int(part) for part in case.split("/"))
         inputs = _make_inputs(batch, heads, window)
         records = _records(inputs[0], batch, heads, window)
         workspace = _workspace(batch, heads, window, torch.device("npu"))
         staged = _bench(inputs, records, workspace, window, "staged", args.iters)
-        fused = _bench(inputs, records, workspace, window, "fused", args.iters, args.items)
+        fused = _bench(inputs, records, workspace, window, "fused", args.iters)
         recurrent = _bench(inputs, records, workspace, window, "recurrent", args.iters)
         delta = (staged - fused) / staged * 100
         print(
-            f"{case:>20} {args.items:>5} {staged:>10.2f} {fused:>10.2f} {recurrent:>13.2f} {delta:>+15.2f}%"
+            f"{case:>20} {staged:>10.2f} {fused:>10.2f} {recurrent:>13.2f} {delta:>+15.2f}%"
         )
 
 
