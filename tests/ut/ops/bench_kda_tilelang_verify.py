@@ -35,6 +35,8 @@ if os.path.isdir(os.path.join(_SCRIPT_DIR, "tilelang")):
 import torch
 import torch_npu  # noqa: F401
 
+from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
+
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.ops.tilelang.kimi import kda_recoverssm as tilelang_verify
@@ -145,8 +147,13 @@ def main():
     args = parse_args()
     torch.npu.set_device(0)
     torch.manual_seed(61566)
-    case = make_case(args.heads, args.window, args.batch)
-    tile, triton = time_both(case.call, case.call, args.pairs, args.settle)
+    init_workspace_manager(torch.device("npu", 0))
+    try:
+        case = make_case(args.heads, args.window, args.batch)
+        tile, triton = time_both(case.call, case.call, args.pairs, args.settle)
+    finally:
+        torch.npu.synchronize()
+        reset_workspace_manager()
     tile_med = statistics.median(tile)
     triton_med = statistics.median(triton)
     print(f"heads={args.heads} window={args.window} batch={args.batch}")
