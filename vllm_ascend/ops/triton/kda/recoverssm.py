@@ -1466,7 +1466,8 @@ class KDARecoverSSMCommitContext:
         """Fold this step's accepted tokens with the TileLang commit kernel.
 
         Returns False when the layout is unsupported so the caller keeps the
-        Triton commit. The conv compaction and deferred gating already ran.
+        Triton commit. One launch per layer, mirroring the verify kernel's
+        interface: tensors are passed directly, no pointer tables.
         """
         if batch == 0 or self.spec_query_len > 8 or len(self.checkpoints) == 0:
             return False
@@ -1474,7 +1475,6 @@ class KDARecoverSSMCommitContext:
             return False
         tilelang_commit = self.tilelang_commit
         kernel = tilelang_commit["kernel"]
-        state_table = tilelang_commit["state_table"]
         stride = state_indices.stride(0)
         key = self._tilelang_commit_key(stride)
         if key.capacity < batch:
@@ -1493,13 +1493,46 @@ class KDARecoverSSMCommitContext:
             plan_buffer[2, :batch].copy_(self.replay_rows[:batch])
         else:
             plan_buffer[2, :batch].copy_(tilelang_commit["record_arange"][:batch])
-        kernel(key, state_table, state_indices[:batch], plan_buffer, batch, self.checkpoints[0].shape[0])
+        state_ref = self.checkpoints[0]
+        pages, heads = state_ref.shape[0], state_ref.shape[1]
+        row_stride = state_ref.stride(0) // 128
+        state_flat = state_ref.as_strided(
+            ((pages - 1) * state_ref.stride(0) + heads * 128, 128),
+            (128, 1),
+        )
+        page_ids = state_indices[:batch]
+        for state, correction, normalized_key, decay in zip(
+            self.checkpoints,
+            self.correction_caches,
+            self.normalized_key_caches,
+            self.decay_caches,
+        ):
+            layer_state = (
+                state_flat
+                if state is state_ref
+                else state.as_strided(
+                    ((pages - 1) * state.stride(0) + heads * 128, 128),
+                    (128, 1),
+                )
+            )
+            kernel(
+                key,
+                layer_state,
+                row_stride,
+                correction,
+                normalized_key,
+                decay,
+                page_ids,
+                plan_buffer,
+                batch,
+                pages,
+            )
         return True
 
     def prepare_tilelang_commit(self, *, register: bool = True) -> bool:
         """Build the pointer table and kernel holder once per context."""
         if self.tilelang_commit is None:
-            from vllm_ascend.ops.tilelang.kimi.kda_commit import KDACommitJitKernel, _layout_key
+            from vllm_ascend.ops.tilelang.kimi.kda_commit import KDACommitJitKernel
 
             checkpoint = self.checkpoints[0]
             correction = self.correction_caches[0]
@@ -1514,32 +1547,8 @@ class KDARecoverSSMCommitContext:
             ):
                 return False
             block_cap = min(64, get_vectorcore_num())
-            state_table = torch.tensor(
-                [
-                    value
-                    for checkpoint, correction, normalized_key, decay in zip(
-                        self.checkpoints,
-                        self.correction_caches,
-                        self.normalized_key_caches,
-                        self.decay_caches,
-                    )
-                    for value in (
-                        checkpoint.data_ptr(),
-                        checkpoint.stride(0),
-                        correction.data_ptr(),
-                        correction.stride(0),
-                        normalized_key.data_ptr(),
-                        normalized_key.stride(0),
-                        decay.data_ptr(),
-                        decay.stride(0),
-                    )
-                ],
-                dtype=torch.int64,
-                device=checkpoint.device,
-            )
             self.tilelang_commit = {
                 "kernel": KDACommitJitKernel(),
-                "state_table": state_table,
                 "plan_buffer": None,
                 "block_cap": block_cap,
                 "keys": {},
@@ -1563,13 +1572,10 @@ class KDARecoverSSMCommitContext:
         tilelang_commit = self.tilelang_commit
         if stride not in tilelang_commit["keys"]:
             tilelang_commit["keys"][stride] = _layout_key(
-                self.checkpoints[0],
-                self.correction_caches[0],
                 self.correction_caches[0].shape[0],
                 self.spec_query_len,
                 stride,
                 tilelang_commit["block_cap"],
-                layers=len(self.checkpoints),
                 heads=self.checkpoints[0].shape[1],
             )
         return tilelang_commit["keys"][stride]
