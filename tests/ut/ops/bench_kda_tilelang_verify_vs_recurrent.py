@@ -8,6 +8,11 @@ runs by default, on identical inputs and in the same timing loop.
 same card as a same-algorithm reference; it is forced through a workspace and
 is not the A5 baseline.
 
+Accuracy is judged against an independent FP64 token recurrence under the
+mixed-tolerance rule of the Kimi Verify e2e test, so no Triton path is used as
+the reference. The recurrent result against that reference also shows whether
+the reference matches the production formula.
+
 Run on one Ascend 950 NPU:
 
     ASCEND_RT_VISIBLE_DEVICES=0 python3 tests/ut/ops/bench_kda_tilelang_verify_vs_recurrent.py
@@ -39,7 +44,14 @@ DEFAULT_CASES = "2/64/6,8/64/6,16/64/6,32/64/6,64/64/6"
 DEFAULT_WARMUP = 30
 DEFAULT_ITERS = 200
 INPUT_SEED = 20261217
-OUTPUT_NAMES = ("correction", "key_gate", "decay", "normalized_key", "out")
+# Mixed-tolerance rule of tests/e2e/.../tilelang/test_kda_recoverssm.py per dtype:
+# (rtol, atol, maximum absolute error); at least 99% of the elements must fall
+# within atol + rtol * |golden|.
+GOLDEN_TOLERANCE = {
+    torch.bfloat16: (2**-6, 2**-6, 1.0),
+    torch.float32: (2**-10, 2**-16, 0.01),
+}
+GOLDEN_PASS_RATIO = 0.99
 
 
 def _make_inputs(batch: int, heads: int, window: int, device):
@@ -124,12 +136,71 @@ def _bench(fn, warmup: int, iters: int) -> float:
     return (time.perf_counter() - start) / iters * 1e6
 
 
-def _report_diff(name: str, actual: torch.Tensor, reference: torch.Tensor) -> str:
-    actual_f, reference_f = actual.float(), reference.float()
-    diff = (actual_f - reference_f).abs()
-    relative = diff.sum().item() / max(reference_f.abs().sum().item(), 1e-12)
-    exact = " bit-exact" if not diff.any().item() else ""
-    return f"{name} max={diff.max().item():.3e} mean={diff.mean().item():.3e} rel={relative:.3e}{exact}"
+def _golden(inputs):
+    """Independent FP64 token recurrence for the output and numerical records."""
+    q, k, v, gate, beta, a_log, bias, checkpoint, starts, pages = inputs
+    q, k, v, gate, beta, a_log, bias, checkpoint = (
+        tensor.detach().to(device="cpu", dtype=torch.float64)
+        for tensor in (q, k, v, gate, beta, a_log, bias, checkpoint)
+    )
+    heads, dim = checkpoint.shape[1:3]
+    starts, pages = starts.tolist(), pages.tolist()
+    out = torch.zeros_like(v)
+    records = {}
+    for row, block in enumerate(pages):
+        current = checkpoint[block].clone()
+        corrections, decays, normalized_keys = [], [], []
+        for token in range(starts[row], starts[row + 1]):
+            key, query = k[0, token], q[0, token]
+            key_norm = torch.linalg.vector_norm(key, dim=-1, keepdim=True)
+            query_norm = torch.linalg.vector_norm(query, dim=-1, keepdim=True)
+            key = key / torch.where(key_norm == 0, 1.0, key_norm)
+            query = query / torch.where(query_norm == 0, 1.0, query_norm) * dim**-0.5
+            gate_input = gate[0, token] + bias.view(heads, dim)
+            a = a_log.view(heads, 1).exp()
+            decay = (LOWER_BOUND * torch.sigmoid(a * gate_input)).exp()
+            current = current * decay[:, None, :]
+            correction = beta[0, token].sigmoid()[:, None] * (v[0, token] - (current * key[:, None, :]).sum(-1))
+            corrections.append(correction)
+            decays.append(decay)
+            normalized_keys.append(key)
+            current = current + correction[:, :, None] * key[:, None, :]
+            out[0, token] = (current * query[:, None, :]).sum(-1)
+        records[row] = tuple(torch.stack(values, dim=1) for values in (corrections, decays, normalized_keys))
+    return out, records
+
+
+def _format(label: str, actual: torch.Tensor, golden: torch.Tensor):
+    rtol, atol, limit = GOLDEN_TOLERANCE[actual.dtype]
+    error = (actual.to(device="cpu", dtype=torch.float64) - golden).abs()
+    ratio = float((error <= atol + rtol * golden.abs()).double().mean())
+    maximum = float(error.max())
+    passed = ratio >= GOLDEN_PASS_RATIO and maximum <= limit
+    return f"{label} {'PASS' if passed else 'FAIL'}(r={ratio:.3f},max={maximum:.1e})", passed
+
+
+def _check_outputs(outputs, inputs, golden_out, golden_records):
+    """Judge one path against the FP64 reference; return (report, passed)."""
+    correction, key_gate, decay, normalized_key, out = outputs
+    k, starts, pages = inputs[1], inputs[8].tolist(), inputs[9].tolist()
+    batch, length = len(pages), starts[1] - starts[0]
+    stacked = [torch.stack([golden_records[row][index] for row in range(batch)]) for index in range(3)]
+    fields, passed = [], True
+    for label, actual, golden in (
+        ("out", out, golden_out),
+        ("corr", correction[:batch, :, :length], stacked[0]),
+        ("decay", decay[:batch, :, :length], stacked[1]),
+        ("nkey", normalized_key[:batch, :, :length], stacked[2]),
+    ):
+        text, ok = _format(label, actual, golden)
+        fields.append(text)
+        passed &= ok
+    raw_key_exact = True
+    for row in range(batch):
+        span = slice(starts[row], starts[row + 1])
+        raw_key_exact &= torch.equal(key_gate[row, :, :length, :DIM].cpu(), k[0, span].transpose(0, 1).cpu())
+    fields.append("kg " + ("bit-exact" if raw_key_exact else "DIFF"))
+    return "  ".join(fields), passed and raw_key_exact
 
 
 def main():
@@ -155,6 +226,11 @@ def main():
     if args.with_staged:
         header += "   staged us (ref)"
     print(header)
+    print(
+        "golden: FP64 token recurrence; bf16 rtol=atol=2^-6 max<=1.0, "
+        "fp32 rtol=2^-10 atol=2^-16 max<=0.01, pass ratio>=0.99"
+    )
+    tally = {}
     for case in args.cases.split(","):
         batch, heads, window = (int(x) for x in case.split("/"))
         torch.manual_seed(INPUT_SEED + batch)
@@ -173,6 +249,7 @@ def main():
 
         # Accuracy first: the first TileLang call also pays the JIT compile,
         # which must stay outside the timed loop.
+        golden_out, golden_records = _golden(inputs)
         tilelang_outputs = _make_outputs(v, capacity, heads, window, device)
         recurrent_outputs = _make_outputs(v, capacity, heads, window, device)
         staged_outputs = _make_outputs(v, capacity, heads, window, device) if workspace is not None else None
@@ -184,12 +261,15 @@ def main():
         torch.npu.synchronize()
         if not torch.equal(checkpoint, checkpoint_before):
             raise SystemExit(f"case {case}: a Verify path modified the checkpoint")
-        print(f"   accuracy, case {case}:", flush=True)
-        for label, reference_outputs in (("recurrent", recurrent_outputs), ("staged", staged_outputs)):
-            if reference_outputs is None:
+        print(f"   golden (FP64) checks, case {case}:", flush=True)
+        paths = (("tilelang", tilelang_outputs), ("recurrent", recurrent_outputs), ("staged", staged_outputs))
+        for label, outputs in paths:
+            if outputs is None:
                 continue
-            for name, actual, reference in zip(OUTPUT_NAMES, tilelang_outputs, reference_outputs):
-                print(f"     tilelang vs {label}: {_report_diff(name, actual, reference)}", flush=True)
+            report, passed = _check_outputs(outputs, inputs, golden_out, golden_records)
+            print(f"     {label:>9}: {report}", flush=True)
+            passed_count, total = tally.get(label, (0, 0))
+            tally[label] = (passed_count + passed, total + 1)
 
         accepted = 0
 
@@ -214,6 +294,8 @@ def main():
             else:
                 line += "     not supported"
         print(line, flush=True)
+    for label, (passed_count, total) in tally.items():
+        print(f"{label}: {passed_count}/{total} cases pass the golden tolerance", flush=True)
 
 
 if __name__ == "__main__":
