@@ -906,24 +906,24 @@ def _make_glm_chunked_verify_kernel(
         key_gate_ptr: T.Tensor(  # type: ignore[valid-type]
             (batch_size, num_heads, window_size, 2 * HEAD_DIM),
             "bfloat16",
-        )
+        ),
         out_ptr: T.Tensor((1, total_tokens, num_heads, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
         decay_ptr: T.Tensor((batch_size, num_heads, window_size, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
         normalized_key_ptr: T.Tensor(  # type: ignore[valid-type]
             (batch_size, num_heads, window_size, HEAD_DIM),
             "bfloat16",
-        )
+        ),
         query_start_ptr: T.Tensor((batch_size + 1,), "int32"),  # type: ignore[valid-type]
         state_indices_ptr: T.StridedTensor((batch_size,), (index_stride,), "int32"),  # type: ignore[valid-type]
         # [core, slot, high/low half, row, dim]
         probe_workspace_ptr: T.Tensor(  # type: ignore[valid-type]
             (actual_aic * 2, 2, 2, PROBE_ROWS, HEAD_DIM),
             "bfloat16",
-        )
+        ),
         projection_workspace_ptr: T.Tensor(  # type: ignore[valid-type]
             (actual_aic * 2, 2, PROBE_ROWS, HEAD_DIM),
             "float32",
-        )
+        ),
         lower_bound: T.float32,
         null_block_id: T.int32,
     ):
