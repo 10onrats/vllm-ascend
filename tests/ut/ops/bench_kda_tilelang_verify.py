@@ -20,12 +20,15 @@ Run under ``ASCEND_RT_VISIBLE_DEVICES`` to pick the card:
 import argparse
 import statistics
 import time
+from importlib.util import find_spec
 from itertools import accumulate
 from types import SimpleNamespace
 
 import torch
 import torch_npu  # noqa: F401
 
+from vllm_ascend.device.device_config import is_950
+from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.ops.tilelang.kimi import kda_recoverssm as tilelang_verify
 from vllm_ascend.ops.triton.kda import recoverssm as triton_recoverssm
 
@@ -77,7 +80,14 @@ def make_case(heads, window, batch):
         kv_cache=(None, state),
     )
     tilelang_verify.prepare_kda_verify([layer])
-    owner = getattr(call["correction_cache"], tilelang_verify.VERIFY_OWNER_ATTRIBUTE)
+    owner = getattr(call["correction_cache"], tilelang_verify.VERIFY_OWNER_ATTRIBUTE, None)
+    if owner is None:
+        raise RuntimeError(
+            "TileLang KDA Verify preparation was skipped: "
+            f"HAS_TILELANG={HAS_TILELANG}, is_950={is_950()}, "
+            f"tilelang.ascend={find_spec('tilelang.ascend') is not None}. "
+            "The bench needs TileLang on Ascend 950."
+        )
     return SimpleNamespace(call=call, layer=layer, owner=owner)
 
 
