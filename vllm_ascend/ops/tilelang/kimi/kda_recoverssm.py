@@ -1474,6 +1474,9 @@ def _make_kda_verify_kernel(
                             current_page = state_indices_ptr[current_request]
                             current_start = query_start_ptr[current_request]
                             current_length = query_start_ptr[current_request + 1] - current_start
+                            current_record = current_request
+                            if use_replay:
+                                current_record = replay_rows_ub[current_request]
                             if current_page > null_block_id:
                                 T.ascend_wait_flag("MTE3_V", 1)
                                 T.ascend_wait_flag("MTE3_V", 3)
