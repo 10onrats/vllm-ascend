@@ -57,10 +57,24 @@ def make_kernel(dtype: str):
                 a_l1 = T.alloc_l1((M, K), dtype)
                 b_l1 = T.alloc_l1((N, K), dtype)
                 c_l0 = T.alloc_l0c((M, N), "float32")
+                # Same flag protocol as the GLM Verify kernel: FIX releases the
+                # accumulator before MMAD and reads L0C only after MMAD is done.
+                T.ascend_set_flag("FIX_M", 0)
                 T.copy(a_ptr[0:M, 0:K], a_l1)
                 T.copy(b_ptr[0:N, 0:K], b_l1)
+                T.ascend_set_flag("MTE2_MTE1", 0)
+                T.ascend_set_flag("MTE2_MTE1", 1)
+                T.ascend_wait_flag("MTE2_MTE1", 0)
+                T.ascend_wait_flag("MTE2_MTE1", 1)
+                T.ascend_wait_flag("FIX_M", 0)
                 T.gemm(a_l1, b_l1, c_l0, transpose_B=True, clear_accum=True)
+                T.ascend_set_flag("MTE1_MTE2", 0)
+                T.ascend_set_flag("MTE1_MTE2", 1)
+                T.ascend_set_flag("M_FIX", 0)
+                T.ascend_wait_flag("M_FIX", 0)
                 T.copy(c_l0, c_ptr[0:M, 0:N])
+                T.ascend_set_flag("FIX_M", 0)
+                T.ascend_wait_flag("FIX_M", 0)
 
     return cube_gemm
 
@@ -86,7 +100,7 @@ def probe(name: str, torch_dtype, device):
     except Exception as error:  # noqa: BLE001
         print(f"[{name}] launch FAILED: {type(error).__name__}: {error}", flush=True)
         return
-    expected = a.double().cpu() @ b.double().cpu().T
+    expected = a.cpu().double() @ b.cpu().double().T
     max_error = (c.double().cpu() - expected).abs().max().item()
     for _ in range(WARMUP):
         kernel(a, b, c)
