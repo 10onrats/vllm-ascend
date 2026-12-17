@@ -28,10 +28,17 @@ import csv
 import gc
 import os
 import statistics
+import sys
 import time
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
+
+# Running this file as a script puts tests/ut/ops first on sys.path, where the
+# tilelang/ test-package directory shadows the installed TileLang distribution.
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if os.path.isdir(os.path.join(_SCRIPT_DIR, "tilelang")):
+    sys.path[:] = [entry for entry in sys.path if os.path.abspath(entry or os.getcwd()) != _SCRIPT_DIR]
 
 import torch
 import torch_npu  # noqa: F401
