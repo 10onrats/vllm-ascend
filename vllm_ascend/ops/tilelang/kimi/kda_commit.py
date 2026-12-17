@@ -143,11 +143,17 @@ def _make_commit_jit() -> Any:
                                 correction[record, head, 0:count, 0:HEAD_DIM],
                                 correction_ub[slot, 0:count, 0:HEAD_DIM],
                             )
-                            T.copy(normalized_keys[record, head, 0:count, 0:HEAD_DIM], key_ub[slot, 0:count, :])
-                            T.copy(decays[record, head, 0:count, 0:HEAD_DIM], decay_ub[slot, 0:count, :])
+                            T.copy(normalized_keys[record, head, 0:count, 0:HEAD_DIM], key_ub[slot, 0:count, 0:HEAD_DIM])
+                            T.copy(decays[record, head, 0:count, 0:HEAD_DIM], decay_ub[slot, 0:count, 0:HEAD_DIM])
                             T.ascend_set_flag("MTE2_V", slot)
                             T.ascend_wait_flag("MTE2_V", slot)
-                            fold(state_ub[slot], correction_ub[slot], key_ub[slot], decay_ub[slot], count)
+                            fold(
+                                state_ub[slot, :, :],
+                                correction_ub[slot, :, :],
+                                key_ub[slot, :, :],
+                                decay_ub[slot, :, :],
+                                count,
+                            )
                             T.ascend_set_flag("V_MTE3", slot)
                             T.ascend_wait_flag("V_MTE3", slot)
                             T.copy(state_ub[slot, :, :], state[dst, head, 0:HEAD_DIM, 0:HEAD_DIM])
