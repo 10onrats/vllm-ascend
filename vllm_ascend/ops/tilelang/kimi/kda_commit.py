@@ -50,16 +50,17 @@ def _make_commit_jit() -> Any:
     @T.macro
     def fold(state_ub, correction_ub, key_ub, decay_ub, slot, count):
         # S <- S * decay[pos] + correction[pos] outer key[pos], matching the
-        # Triton commit's forward recurrence over the accepted prefix.
-        with T.SimtVF(threads=128):
-            for pos in T.unroll(MAX_WINDOW, explicit=True):
-                if pos < count:
-                    for i in T.Parallel(HEAD_DIM * HEAD_DIM):
-                        v = i // HEAD_DIM
-                        k = i % HEAD_DIM
-                        state_ub[slot, v, k] = state_ub[slot, v, k] * T.Cast(
-                            "float32", decay_ub[slot, pos, k]
-                        ) + correction_ub[slot, pos, v] * T.Cast("float32", key_ub[slot, pos, k])
+        # Triton commit's forward recurrence over the accepted prefix. The
+        # caller already runs inside one SimtVF block: nested VF blocks are
+        # rejected by the Ascend codegen, so this macro must not open one.
+        for pos in T.serial(MAX_WINDOW):
+            if pos < count:
+                for i in T.Parallel(HEAD_DIM * HEAD_DIM):
+                    v = i // HEAD_DIM
+                    k = i % HEAD_DIM
+                    state_ub[slot, v, k] = state_ub[slot, v, k] * T.Cast(
+                        "float32", decay_ub[slot, pos, k]
+                    ) + correction_ub[slot, pos, v] * T.Cast("float32", key_ub[slot, pos, k])
 
     @tilelang.jit(target="ascend", execution_backend="tvm_ffi")
     def kda_commit(
