@@ -25,6 +25,7 @@ sides replay/commit the same counts every execution.
 import argparse
 import contextlib
 import csv
+import faulthandler
 import gc
 import os
 import statistics
@@ -282,13 +283,13 @@ def build_case(shape: tuple, pattern: str, label: str) -> Case:
             VerifyCompileKey(batch, True, indices.stride(0), heads_dim, True, replay)
             for replay in (False, True)
         ]
-        # The commit kernel's one-time TileLang build is silent (no stdout
-        # progress); warming it here puts it inside the visible progress bar.
-        context.prepare_tilelang_commit()
-        commit_key = context._tilelang_commit_key(indices.stride(0))
-        context.tilelang_commit["kernel"].register_warmup((commit_key,))
         registry = JitWarmupRegistry(None)
         with registry.activate():
+            # The commit kernel's one-time TileLang build must sit inside the
+            # active registry, or it compiles silently outside the progress bar.
+            context.prepare_tilelang_commit()
+            commit_key = context._tilelang_commit_key(indices.stride(0))
+            context.tilelang_commit["kernel"].register_warmup((commit_key,))
             tilelang_verify.register_kda_verify(
                 {str(index): layer for index, layer in enumerate(layers)}, keys=keys
             )
@@ -552,13 +553,17 @@ def main() -> None:
         raise SystemExit("requires an Ascend NPU")
     torch.npu.set_device(0)
     init_workspace_manager(torch.device("npu", 0))
+    # A stuck TileLang build is silent; dump the Python stack periodically so
+    # a hang identifies itself instead of looking like a frozen progress bar.
+    faulthandler.dump_traceback_later(180, repeat=True)
     print(f"operators: {recoverssm_module.__file__}")
     print("immediate: stock Triton verify + full Triton state commit")
     print("tilelang : TileLang fused-replay verify + TileLang commit")
     print(f"timing: torch_npu.profiler kernel durations (traces in {TRACE_ROOT}/)")
     print(
         f"{args.pairs} ABBA pairs ({2 * args.pairs} executions per path),"
-        f" {args.settle:.1f}s settle per case"
+        f" {args.settle:.1f}s settle per case",
+        flush=True,
     )
     rows = []
     try:
@@ -580,6 +585,7 @@ def main() -> None:
     finally:
         torch.npu.synchronize()
         reset_workspace_manager()
+        faulthandler.cancel_traceback_later()
     print(
         "| B / L / H / Q | Acceptance | immediate verify / layer"
         " | tilelang verify / layer | immediate commit | tilelang commit"
