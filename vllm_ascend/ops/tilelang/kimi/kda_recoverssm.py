@@ -1023,9 +1023,9 @@ def _make_kda_verify_kernel(
                 if use_replay:
                     for fold_done in T.serial(my_pairs):
                         if fold_done % 2 == 0:
-                            T.ascend_cross_core_wait_flag(2, "PIPE_V_MTE2", 0)
+                            T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 2)
                         else:
-                            T.ascend_cross_core_wait_flag(2, "PIPE_V_MTE2", 1)
+                            T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 3)
                 pt0_0 = 2 * pair_start
                 ps0_0 = state_indices_ptr[pt0_0 // num_heads]
                 if ps0_0 > null_block_id:
@@ -1269,9 +1269,9 @@ def _make_kda_verify_kernel(
                                 T.ascend_set_flag("MTE3_V", 8)
                                 T.ascend_wait_flag("MTE3_V", 8)
                         if fold_slot == 0:
-                            T.ascend_cross_core_set_flag(2, "PIPE_V_MTE2", 0)
+                            T.ascend_cross_core_set_flag(2, "PIPE_MTE2", 2)
                         else:
-                            T.ascend_cross_core_set_flag(2, "PIPE_V_MTE2", 1)
+                            T.ascend_cross_core_set_flag(2, "PIPE_MTE2", 3)
                 for step in T.serial(my_pairs + 1):
                     if step < my_pairs:
                         cur_slot = step % 2
