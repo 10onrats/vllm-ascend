@@ -48,22 +48,18 @@ def _make_commit_jit() -> Any:
     from tilelang.ascend.language.kernel import get_thread_binding
 
     @T.macro
-    def fold(state_ub, correction_ub, key_ub, decay_ub, count):
+    def fold(state_ub, correction_ub, key_ub, decay_ub, slot, count):
         # S <- S * decay[pos] + correction[pos] outer key[pos], matching the
         # Triton commit's forward recurrence over the accepted prefix.
-        state_flat = T.reshape(state_ub, (HEAD_DIM * HEAD_DIM,))
-        key_flat = T.reshape(key_ub, (MAX_WINDOW * HEAD_DIM,))
-        decay_flat = T.reshape(decay_ub, (MAX_WINDOW * HEAD_DIM,))
-        correction_flat = T.reshape(correction_ub, (MAX_WINDOW * HEAD_DIM,))
         with T.SimtVF(threads=128):
             for pos in T.unroll(MAX_WINDOW, explicit=True):
                 if pos < count:
                     for i in T.Parallel(HEAD_DIM * HEAD_DIM):
                         v = i // HEAD_DIM
                         k = i % HEAD_DIM
-                        state_flat[i] = state_flat[i] * T.Cast(
-                            "float32", decay_flat[pos * HEAD_DIM + k]
-                        ) + correction_flat[pos * HEAD_DIM + v] * T.Cast("float32", key_flat[pos * HEAD_DIM + k])
+                        state_ub[slot, v, k] = state_ub[slot, v, k] * T.Cast(
+                            "float32", decay_ub[slot, pos, k]
+                        ) + correction_ub[slot, pos, v] * T.Cast("float32", key_ub[slot, pos, k])
 
     @tilelang.jit(target="ascend", execution_backend="tvm_ffi")
     def kda_commit(
@@ -147,13 +143,7 @@ def _make_commit_jit() -> Any:
                             T.copy(decays[record, head, 0:count, 0:HEAD_DIM], decay_ub[slot, 0:count, 0:HEAD_DIM])
                             T.ascend_set_flag("MTE2_V", slot)
                             T.ascend_wait_flag("MTE2_V", slot)
-                            fold(
-                                state_ub[slot, :, :],
-                                correction_ub[slot, :, :],
-                                key_ub[slot, :, :],
-                                decay_ub[slot, :, :],
-                                count,
-                            )
+                            fold(state_ub, correction_ub, key_ub, decay_ub, slot, count)
                             T.ascend_set_flag("V_MTE3", slot)
                             T.ascend_wait_flag("V_MTE3", slot)
                             T.copy(state_ub[slot, :, :], state[dst, head, 0:HEAD_DIM, 0:HEAD_DIM])
