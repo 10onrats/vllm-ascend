@@ -166,6 +166,13 @@ class KDAParallelVerify:
             ("ascend_kda_verify", self.device, self.cube_cores), allocate
         )
 
+    def _replay_placeholder(self) -> torch.Tensor:
+        """Stride-1 dummy for the ABI-declared replay pointers when unused."""
+        return current_workspace_manager().get_persistent_resource(
+            ("ascend_kda_verify_replay_placeholder", self.device, self.capacity),
+            lambda: torch.zeros(self.capacity, dtype=torch.int32, device=self.device),
+        )
+
     def layout(self, state: torch.Tensor) -> VerifyLayout | None:
         if (
             state.device != self.device
@@ -296,8 +303,8 @@ class KDAParallelVerify:
             indices,
             probes[: cores * VERIFY_SUBCORES],
             projected[: cores * VERIFY_SUBCORES],
-            (record_indices[:batch] if replay else indices),
-            (replay_commit_lens[:batch] if replay else indices),
+            (record_indices[:batch] if replay else self._replay_placeholder()[:batch]),
+            (replay_commit_lens[:batch] if replay else self._replay_placeholder()[:batch]),
             lower_bound or 0.0,
             NULL_BLOCK_ID,
         )
