@@ -79,10 +79,10 @@ def _make_commit_jit() -> Any:
                 row = safe_task // heads
                 head = safe_task % heads
                 if task < tasks:
-                    count = P[row]
+                    count = P[0, row]
                     src = PageIds[row]
-                    dst = P[capacity + row]
-                    record = P[2 * capacity + row]
+                    dst = P[1, row]
+                    record = P[2, row]
                     if (
                         count > 0
                         and count <= window
