@@ -67,67 +67,62 @@ def _make_commit_jit() -> Any:
         P: T.Tensor((PLAN_ROWS * capacity,), "int32")  # type: ignore[no-redef]
         tasks = batch * heads
         with T.Kernel(block_cap) as block:  # noqa: SIM117 - preserve nested TileLang scopes
-            with T.SimtVF(threads=key.threads):
-                state_ub = T.alloc_shared((DMA_SLOTS, HEAD_DIM, HEAD_DIM), "float32")
-                correction_ub = T.alloc_shared((DMA_SLOTS, window, HEAD_DIM), "float32")
-                key_ub = T.alloc_shared((DMA_SLOTS, window, HEAD_DIM), "bfloat16")
-                decay_ub = T.alloc_shared((DMA_SLOTS, window, HEAD_DIM), "bfloat16")
-                for slot in T.unroll(DMA_SLOTS):
-                    T.ascend_set_flag("MTE3_MTE2", slot)
-                for wave in T.serial((tasks + block_cap - 1) // block_cap):
-                    task = wave * block_cap + block
-                    safe_task = T.min(task, T.max(tasks - 1, 0))
-                    row = safe_task // heads
-                    head = safe_task % heads
-                    if task < tasks:
-                        count = P[row]
-                        src = PageIds[row]
-                        dst = P[capacity + row]
-                        record = P[2 * capacity + row]
-                        if (
-                            count > 0
-                            and count <= window
-                            and record >= 0
-                            and record < capacity
-                            and src > 0
-                            and src < pages
-                            and dst > 0
-                            and dst < pages
-                        ):
-                            slot = task % DMA_SLOTS
-                            state_row = src * row_stride + head * HEAD_DIM
-                            T.ascend_wait_flag("MTE3_MTE2", slot)
-                            T.copy(S[state_row : state_row + HEAD_DIM, 0:HEAD_DIM], state_ub[slot, :, :])
-                            T.copy(
-                                C[record, head, 0:count, 0:HEAD_DIM],
-                                correction_ub[slot, 0:count, 0:HEAD_DIM],
-                            )
-                            T.copy(K[record, head, 0:count, 0:HEAD_DIM], key_ub[slot, 0:count, 0:HEAD_DIM])
-                            T.copy(D[record, head, 0:count, 0:HEAD_DIM], decay_ub[slot, 0:count, 0:HEAD_DIM])
-                            T.ascend_set_flag("MTE2_V", slot)
-                            T.ascend_wait_flag("MTE2_V", slot)
-                            # S <- S * decay[pos] + correction[pos] outer key[pos],
-                            # the Triton commit's forward recurrence over the
-                            # accepted prefix, inlined into the kernel's SimtVF
-                            # block (a macro boundary would re-enter SimtVF and
-                            # the Ascend codegen rejects nested VF blocks).
-                            for pos in T.serial(window):
-                                if pos < count:
-                                    for i in T.Parallel(HEAD_DIM * HEAD_DIM):
-                                        v = i // HEAD_DIM
-                                        k = i % HEAD_DIM
-                                        state_ub[slot, v, k] = state_ub[slot, v, k] * T.Cast(
-                                            "float32", decay_ub[slot, pos, k]
-                                        ) + correction_ub[slot, pos, v] * T.Cast(
-                                            "float32", key_ub[slot, pos, k]
-                                        )
-                            T.ascend_set_flag("V_MTE3", slot)
-                            T.ascend_wait_flag("V_MTE3", slot)
-                            dst_row = dst * row_stride + head * HEAD_DIM
-                            T.copy(state_ub[slot, :, :], S[dst_row : dst_row + HEAD_DIM, 0:HEAD_DIM])
-                            T.ascend_set_flag("MTE3_MTE2", slot)
-                for slot in T.unroll(DMA_SLOTS):
-                    T.ascend_wait_flag("MTE3_MTE2", slot)
+            state_ub = T.alloc_shared((DMA_SLOTS, HEAD_DIM, HEAD_DIM), "float32")
+            correction_ub = T.alloc_shared((DMA_SLOTS, window, HEAD_DIM), "float32")
+            key_ub = T.alloc_shared((DMA_SLOTS, window, HEAD_DIM), "bfloat16")
+            decay_ub = T.alloc_shared((DMA_SLOTS, window, HEAD_DIM), "bfloat16")
+            for slot in T.unroll(DMA_SLOTS):
+                T.ascend_set_flag("MTE3_MTE2", slot)
+            for wave in T.serial((tasks + block_cap - 1) // block_cap):
+                task = wave * block_cap + block
+                safe_task = T.min(task, T.max(tasks - 1, 0))
+                row = safe_task // heads
+                head = safe_task % heads
+                if task < tasks:
+                    count = P[row]
+                    src = PageIds[row]
+                    dst = P[capacity + row]
+                    record = P[2 * capacity + row]
+                    if (
+                        count > 0
+                        and count <= window
+                        and record >= 0
+                        and record < capacity
+                        and src > 0
+                        and src < pages
+                        and dst > 0
+                        and dst < pages
+                    ):
+                        slot = task % DMA_SLOTS
+                        state_row = src * row_stride + head * HEAD_DIM
+                        T.ascend_wait_flag("MTE3_MTE2", slot)
+                        T.copy(S[state_row : state_row + HEAD_DIM, 0:HEAD_DIM], state_ub[slot, :, :])
+                        T.copy(C[record, head, 0:count, 0:HEAD_DIM], correction_ub[slot, 0:count, 0:HEAD_DIM])
+                        T.copy(K[record, head, 0:count, 0:HEAD_DIM], key_ub[slot, 0:count, 0:HEAD_DIM])
+                        T.copy(D[record, head, 0:count, 0:HEAD_DIM], decay_ub[slot, 0:count, 0:HEAD_DIM])
+                        T.ascend_set_flag("MTE2_V", slot)
+                        T.ascend_wait_flag("MTE2_V", slot)
+                        # S <- S * decay[pos] + correction[pos] outer key[pos],
+                        # the Triton commit's forward recurrence over the
+                        # accepted prefix. T.Parallel opens its own SimtVF
+                        # region here in the kernel body, like the verify kernel.
+                        for pos in T.serial(window):
+                            if pos < count:
+                                for i in T.Parallel(HEAD_DIM * HEAD_DIM):
+                                    v = i // HEAD_DIM
+                                    k = i % HEAD_DIM
+                                    state_ub[slot, v, k] = state_ub[slot, v, k] * T.Cast(
+                                        "float32", decay_ub[slot, pos, k]
+                                    ) + correction_ub[slot, pos, v] * T.Cast(
+                                        "float32", key_ub[slot, pos, k]
+                                    )
+                        T.ascend_set_flag("V_MTE3", slot)
+                        T.ascend_wait_flag("V_MTE3", slot)
+                        dst_row = dst * row_stride + head * HEAD_DIM
+                        T.copy(state_ub[slot, :, :], S[dst_row : dst_row + HEAD_DIM, 0:HEAD_DIM])
+                        T.ascend_set_flag("MTE3_MTE2", slot)
+            for slot in T.unroll(DMA_SLOTS):
+                T.ascend_wait_flag("MTE3_MTE2", slot)
 
     return kda_commit
 
