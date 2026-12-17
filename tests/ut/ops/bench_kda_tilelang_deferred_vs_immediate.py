@@ -211,19 +211,15 @@ def build_case(shape: tuple, pattern: str, label: str) -> Case:
             (page_stride, value_dim * key_dim, key_dim, 1),
         )
         state.copy_(torch.randn(state.shape, dtype=torch.float32, device=device) * 0.05)
-        correction = allocate(
-            (slots, heads, spec_query_len, value_dim),
-            torch.float32,
-            (page_stride, spec_query_len * value_dim, value_dim, 1),
+        # TileLang verify and commit require dense record caches; the serving
+        # page-stride views live only in the checkpoint pool.
+        correction = torch.empty(
+            (slots, heads, spec_query_len, value_dim), dtype=torch.float32, device=device
         )
         correction.copy_(
             torch.randn(correction.shape, dtype=torch.float32, device=device) * 0.05
         )
-        kg = allocate(
-            (slots, heads, spec_query_len, 2 * key_dim),
-            dtype,
-            (wide_stride, spec_query_len * 2 * key_dim, 2 * key_dim, 1),
-        )
+        kg = torch.empty((slots, heads, spec_query_len, 2 * key_dim), dtype=dtype, device=device)
         kg.copy_(torch.randn(kg.shape, dtype=dtype, device=device) * 0.1)
         decay = torch.empty(
             (slots, heads, spec_query_len, key_dim), dtype=torch.bfloat16, device=device
@@ -240,13 +236,16 @@ def build_case(shape: tuple, pattern: str, label: str) -> Case:
         )
         conv.copy_(torch.randn(conv.shape, dtype=dtype, device=device))
         stored_conv = conv if is_conv_state_dim_first() else conv.transpose(-1, -2)
-        projections = torch.randn(
-            1, batch * spec_query_len, 4 * heads * key_dim, dtype=dtype, device=device
+        # Kimi serves Q/K/V packed in one projection with raw_g separate; the
+        # TileLang fast path requires exactly this layout (or it falls back).
+        qkv = torch.randn(
+            1, batch * spec_query_len, 3 * heads * key_dim, dtype=dtype, device=device
         )
-        q, k, v, raw_g = (
+        q, k, v = (
             part.view(1, batch * spec_query_len, heads, key_dim)
-            for part in projections.split(heads * key_dim, dim=-1)
+            for part in qkv.split(heads * key_dim, dim=-1)
         )
+        raw_g = torch.randn(1, batch * spec_query_len, heads, key_dim, dtype=dtype, device=device)
         raw_beta = torch.randn(1, batch * spec_query_len, heads, dtype=dtype, device=device)
         a_log = torch.randn(heads, device=device) * 0.1
         dt_bias = torch.randn(heads * key_dim, device=device) * 0.1
@@ -283,17 +282,20 @@ def build_case(shape: tuple, pattern: str, label: str) -> Case:
             VerifyCompileKey(batch, True, indices.stride(0), heads_dim, True, replay)
             for replay in (False, True)
         ]
+        # The commit kernel's one-time TileLang build is silent (no stdout
+        # progress); warming it here puts it inside the visible progress bar.
+        context.prepare_tilelang_commit()
+        commit_key = context._tilelang_commit_key(indices.stride(0))
+        context.tilelang_commit["kernel"].register_warmup((commit_key,))
         registry = JitWarmupRegistry(None)
         with registry.activate():
             tilelang_verify.register_kda_verify(
                 {str(index): layer for index, layer in enumerate(layers)}, keys=keys
             )
         registry.warmup()
-        # Compile the commit kernel eagerly so its one-time TileLang build
-        # does not land inside the measured executions.
-        context.prepare_tilelang_commit()
-        context.register_tilelang_commit_warmup()
-        context._tilelang_commit_key(indices.stride(0))
+        owner = getattr(layers[0].recoverssm_records.correction, tilelang_verify.VERIFY_OWNER_ATTRIBUTE)
+        if owner.kernel is None:
+            raise RuntimeError("TileLang KDA verify layout was rejected; check the bench's record layouts")
     return Case(
         label=label,
         layers=layers,
@@ -446,25 +448,42 @@ def _medians(records: list) -> tuple:
     )
 
 
+@contextlib.contextmanager
+def _defer_all_batches():
+    """Force the deferred gate regardless of batch size.
+
+    The engine defers only from _DEFERRED_REPLAY_BATCH_THRESHOLD up; this
+    bench stages the plan explicitly on every step, so the gate must accept
+    it at every batch for the deferred side to measure the fused path.
+    """
+    saved = recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD
+    recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD = 0
+    try:
+        yield
+    finally:
+        recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD = saved
+
+
 @torch.inference_mode()
 def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
     cases = (
         build_case(shape, pattern, "immediate"),
         build_case(shape, pattern, "tilelang"),
     )
-    for case in cases:
-        # Sustained real steps settle the frequency governor and put the
-        # deferred path in steady state (its pending counts equal counts).
-        deadline = time.perf_counter() + args.settle
-        while time.perf_counter() < deadline:
-            case.step()
-        torch.npu.synchronize()
-        if not all(torch.isfinite(output).all().item() for output in case.outputs):
-            raise RuntimeError(
-                f"non-finite verify output for {shape} {pattern} ({case.label})"
-            )
-    tilelang_case = cases[1]
-    tilelang_case.snapshot_plan()
+    with _defer_all_batches():
+        for case in cases:
+            # Sustained real steps settle the frequency governor and put the
+            # deferred path in steady state (its pending counts equal counts).
+            deadline = time.perf_counter() + args.settle
+            while time.perf_counter() < deadline:
+                case.step()
+            torch.npu.synchronize()
+            if not all(torch.isfinite(output).all().item() for output in case.outputs):
+                raise RuntimeError(
+                    f"non-finite verify output for {shape} {pattern} ({case.label})"
+                )
+        tilelang_case = cases[1]
+        tilelang_case.snapshot_plan()
 
     def queue_execution(case: Case) -> None:
         case.reset_state()
@@ -482,11 +501,15 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
         sequence += ["immediate", "tilelang", "tilelang", "immediate"]
     by_label = {case.label: case for case in cases}
     known = _trace_csvs(TRACE_ROOT)
-    with profile(
-        activities=[ProfilerActivity.NPU],
-        on_trace_ready=tensorboard_trace_handler(TRACE_ROOT),
-        **_profiler_options(),
-    ), skipped_kernels(recoverssm_module, PLAN_KERNELS):
+    with (
+        _defer_all_batches(),
+        profile(
+            activities=[ProfilerActivity.NPU],
+            on_trace_ready=tensorboard_trace_handler(TRACE_ROOT),
+            **_profiler_options(),
+        ),
+        skipped_kernels(recoverssm_module, PLAN_KERNELS),
+    ):
         for label in sequence:
             queue_execution(by_label[label])
         torch.npu.synchronize()
