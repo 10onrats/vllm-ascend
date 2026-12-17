@@ -125,8 +125,11 @@ def _bench(fn, warmup: int, iters: int) -> float:
 
 
 def _report_diff(name: str, actual: torch.Tensor, reference: torch.Tensor) -> str:
-    diff = (actual.float() - reference.float()).abs()
-    return f"{name} max={diff.max().item():.3e} mean={diff.mean().item():.3e}"
+    actual_f, reference_f = actual.float(), reference.float()
+    diff = (actual_f - reference_f).abs()
+    relative = diff.sum().item() / max(reference_f.abs().sum().item(), 1e-12)
+    exact = " bit-exact" if not diff.any().item() else ""
+    return f"{name} max={diff.max().item():.3e} mean={diff.mean().item():.3e} rel={relative:.3e}{exact}"
 
 
 def main():
@@ -162,18 +165,31 @@ def main():
         owner = GLMParallelVerify(capacity=capacity, heads=heads, window=window, device=device)
         owner.bind(checkpoint, {})
 
+        workspace = None
+        if args.with_staged:
+            candidate = KDAChunkedVerifyWorkspace.for_worker(capacity, heads, device, window=window)
+            if candidate is not None and candidate.supports(q, k, v, checkpoint, batch, window, LOWER_BOUND):
+                workspace = candidate
+
         # Accuracy first: the first TileLang call also pays the JIT compile,
         # which must stay outside the timed loop.
         tilelang_outputs = _make_outputs(v, capacity, heads, window, device)
         recurrent_outputs = _make_outputs(v, capacity, heads, window, device)
+        staged_outputs = _make_outputs(v, capacity, heads, window, device) if workspace is not None else None
         if _run_tilelang(owner, inputs, tilelang_outputs) is None:
             raise SystemExit(f"case {case}: TileLang path rejected the inputs; check GLMParallelVerify._eligible")
         _run_triton(inputs, recurrent_outputs, window, None)
+        if staged_outputs is not None:
+            _run_triton(inputs, staged_outputs, window, workspace)
         torch.npu.synchronize()
         if not torch.equal(checkpoint, checkpoint_before):
             raise SystemExit(f"case {case}: a Verify path modified the checkpoint")
-        for name, actual, reference in zip(OUTPUT_NAMES, tilelang_outputs, recurrent_outputs):
-            print(f"   vs recurrent: {_report_diff(name, actual, reference)}", flush=True)
+        print(f"   accuracy, case {case}:", flush=True)
+        for label, reference_outputs in (("recurrent", recurrent_outputs), ("staged", staged_outputs)):
+            if reference_outputs is None:
+                continue
+            for name, actual, reference in zip(OUTPUT_NAMES, tilelang_outputs, reference_outputs):
+                print(f"     tilelang vs {label}: {_report_diff(name, actual, reference)}", flush=True)
 
         accepted = 0
 
@@ -191,10 +207,7 @@ def main():
             f"{recurrent_us:>12.2f}   {recurrent_us / tilelang_us:>6.2f}x"
         )
         if args.with_staged:
-            workspace = KDAChunkedVerifyWorkspace.for_worker(capacity, heads, device, window=window)
-            supported = workspace is not None and workspace.supports(q, k, v, checkpoint, batch, window, LOWER_BOUND)
-            if supported:
-                staged_outputs = _make_outputs(v, capacity, heads, window, device)
+            if workspace is not None:
                 run_staged = lambda: _run_triton(inputs, staged_outputs, window, workspace)
                 staged_us = _bench(run_staged, args.warmup, args.iters)
                 line += f"   {staged_us:>14.2f}"
