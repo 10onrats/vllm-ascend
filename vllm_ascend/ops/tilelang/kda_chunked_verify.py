@@ -732,9 +732,11 @@ def _make_correction_solve_source(window_size: int) -> str:
             lines.append(f"    vlds(vv, vfp, {off}, NORM);")
             lines.append(f"    vlds(vp, yp, {off}, NORM);")
             lines.append(f"    vsub(vc{t}, vv, vp, pg32, MODE_ZEROING);")
+            # Scale the residual by beta before the elimination: akk_s already
+            # carries the target beta, so scaling afterwards would apply it twice.
+            lines.append(f"    vmuls(vc{t}, vc{t}, b_s[{t}], pg32, MODE_ZEROING);")
             for s in range(t):
                 lines.append(f"    vaxpy(vc{t}, vc{s}, akk_s[{base + s}], pg32);")
-            lines.append(f"    vmuls(vc{t}, vc{t}, b_s[{t}], pg32, MODE_ZEROING);")
             lines.append(f"    vsts(vc{t}, cp, {off}, NORM_B32, pg32);")
             lines.append(f"    vlds(vo, yp, {y_q_off}, NORM);")
             for s in range(t):
