@@ -408,8 +408,14 @@ def _assign_rows(
     num_layers: int,
 ) -> dict[str, list]:
     """Walk the trace in execution order: L verify kernels, then the
-    path's commit kernel, per execution."""
+    path's commit kernel(s), per execution.
+
+    The immediate path commits all layers in one Triton launch; the
+    TileLang path launches one commit kernel per layer, so their
+    durations are summed per execution.
+    """
     records = {label: [] for label in ("immediate", "tilelang")}
+    commit_launches = {"immediate": 1, "tilelang": num_layers}
     position = 0
     for label in sequence:
         verify = []
@@ -421,13 +427,16 @@ def _assign_rows(
                 )
             verify.append(duration)
             position += 1
-        name, duration, _ = rows[position]
-        if not any(mark in name for mark in COMMIT_MARKS):
-            raise RuntimeError(
-                f"expected a commit kernel at trace row {position}, got {name!r}"
-            )
-        records[label].append((verify, duration))
-        position += 1
+        commit_us = 0.0
+        for _ in range(commit_launches[label]):
+            name, duration, _ = rows[position]
+            if not any(mark in name for mark in COMMIT_MARKS):
+                raise RuntimeError(
+                    f"expected a commit kernel at trace row {position}, got {name!r}"
+                )
+            commit_us += duration
+            position += 1
+        records[label].append((verify, commit_us))
     if position != len(rows):
         raise RuntimeError(
             f"the trace holds {len(rows)} measured kernels but the run"
