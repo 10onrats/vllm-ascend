@@ -40,21 +40,6 @@ def _make_commit_jit() -> Any:
     import tilelang
     import tilelang.ascend.language as T
 
-    @T.macro
-    def fold(state_ub, correction_ub, key_ub, decay_ub, slot, count, window):
-        # S <- S * decay[pos] + correction[pos] outer key[pos], matching the
-        # Triton commit's forward recurrence over the accepted prefix. The
-        # caller already runs inside one SimtVF block: nested VF blocks are
-        # rejected by the Ascend codegen, so this macro must not open one.
-        for pos in T.serial(window):
-            if pos < count:
-                for i in T.Parallel(HEAD_DIM * HEAD_DIM):
-                    v = i // HEAD_DIM
-                    k = i % HEAD_DIM
-                    state_ub[slot, v, k] = state_ub[slot, v, k] * T.Cast(
-                        "float32", decay_ub[slot, pos, k]
-                    ) + correction_ub[slot, pos, v] * T.Cast("float32", key_ub[slot, pos, k])
-
     @tilelang.jit(target="ascend", execution_backend="tvm_ffi")
     def kda_commit(
         S,
@@ -121,7 +106,21 @@ def _make_commit_jit() -> Any:
                             T.copy(D[record, head, 0:count, 0:HEAD_DIM], decay_ub[slot, 0:count, 0:HEAD_DIM])
                             T.ascend_set_flag("MTE2_V", slot)
                             T.ascend_wait_flag("MTE2_V", slot)
-                            fold(state_ub, correction_ub, key_ub, decay_ub, slot, count, window)
+                            # S <- S * decay[pos] + correction[pos] outer key[pos],
+                            # the Triton commit's forward recurrence over the
+                            # accepted prefix, inlined into the kernel's SimtVF
+                            # block (a macro boundary would re-enter SimtVF and
+                            # the Ascend codegen rejects nested VF blocks).
+                            for pos in T.serial(window):
+                                if pos < count:
+                                    for i in T.Parallel(HEAD_DIM * HEAD_DIM):
+                                        v = i // HEAD_DIM
+                                        k = i % HEAD_DIM
+                                        state_ub[slot, v, k] = state_ub[slot, v, k] * T.Cast(
+                                            "float32", decay_ub[slot, pos, k]
+                                        ) + correction_ub[slot, pos, v] * T.Cast(
+                                            "float32", key_ub[slot, pos, k]
+                                        )
                             T.ascend_set_flag("V_MTE3", slot)
                             T.ascend_wait_flag("V_MTE3", slot)
                             dst_row = dst * row_stride + head * HEAD_DIM
