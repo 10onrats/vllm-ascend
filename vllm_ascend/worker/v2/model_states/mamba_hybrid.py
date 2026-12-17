@@ -25,6 +25,7 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.worker import mamba_utils
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
@@ -48,6 +49,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
+from vllm_ascend.ops.triton.kda.recoverssm import KDARecoverSSMCommitContext
 from vllm_ascend.utils import model_uses_kimi_kda, model_uses_kpool_indexer
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
@@ -141,6 +143,45 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         self._layerwise_mamba_copy: _LayerwiseMambaCopyState | None = None
         self._layer_state_ranges: dict[str, tuple[int, int]] | None = None
         self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor] | None = None
+        # Request slot of each live request, for the deferred RecoverSSM fold a
+        # departing request must run before its checkpoint is recycled.
+        self._kda_request_slots: dict[str, int] = {}
+
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        super().add_request(req_index, new_req_data)
+        self._kda_request_slots[new_req_data.req_id] = req_index
+
+    def remove_request(self, req_id: str) -> None:
+        # The upstream runner calls this before freeing the request slot, so
+        # the departing request's checkpoint is still owned by it here.
+        self._fold_pending_kda_departure(req_id)
+        super().remove_request(req_id)
+        self._kda_request_slots.pop(req_id, None)
+
+    def _fold_pending_kda_departure(self, req_id: str) -> None:
+        if self.recoverssm is None:
+            return
+        req_index = self._kda_request_slots.get(req_id)
+        if req_index is None:
+            return
+        context = self._kda_replay_context()
+        if context is None:
+            return
+        request_indices = torch.tensor([req_index], dtype=torch.int32, device=self.device)
+        context.fold_pending_departure(request_indices)
+
+    def _kda_replay_context(self) -> "KDARecoverSSMCommitContext | None":
+        kv_cache_config = getattr(self, "kv_cache_config", None)
+        if kv_cache_config is None:
+            return None
+        forward_context = self.vllm_config.compilation_config.static_forward_context
+        layers = [
+            forward_context[name]
+            for group in kv_cache_config.kv_cache_groups
+            for name in group.layer_names
+            if name in forward_context
+        ]
+        return KDARecoverSSMCommitContext.find_for_layers(layers)
 
     def _get_aligned_state_index_views(self, indices: torch.Tensor) -> tuple[torch.Tensor, ...]:
         # The gather refreshes values in fixed storage. Reuse only row views;

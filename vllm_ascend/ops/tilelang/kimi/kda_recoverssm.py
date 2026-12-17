@@ -18,6 +18,7 @@ from vllm.v1.worker.workspace import current_workspace_manager
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
+from vllm_ascend.ops.triton.kda.recoverssm import _find_replay_context
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify as _fallback_verify
 
 BETA_ALIGNMENT = 16  # BF16 MTE rows start on a 32-byte UB boundary.
@@ -53,6 +54,7 @@ class VerifyCompileKey:
     index_stride: int
     gate_stride: int
     bounded: bool
+    replay: bool = False
 
 
 class VerifyKernel(AscendTileLangJitKernel[VerifyCompileKey]):
@@ -87,6 +89,8 @@ class VerifyKernel(AscendTileLangJitKernel[VerifyCompileKey]):
                 packed_qkv=key.packed,
                 index_stride=key.index_stride,
                 gate_token_stride=key.gate_stride,
+            use_replay=key.replay,
+            record_capacity=self.capacity,
             )
             self._compiled_cache[key] = tilelang.compile(
                 primitive,
@@ -195,9 +199,10 @@ class KDAParallelVerify:
         # The window-strided view also covers eager/spec metadata variants.
         self.kernel.register_warmup(
             tuple(
-                VerifyCompileKey(batch, True, stride, self.heads * HEAD_DIM, bounded)
+                VerifyCompileKey(batch, True, stride, self.heads * HEAD_DIM, bounded, replay)
                 for batch in range(1, self.capacity + 1)
                 for stride in (1, self.window)
+                for replay in (False, True)
             )
         )
 
@@ -219,6 +224,8 @@ class KDAParallelVerify:
         out,
         decay,
         normalized_key,
+        record_indices=None,
+        replay_commit_lens=None,
     ):
         layout = self.layout(state)
         if layout is None or not self._eligible(
@@ -232,7 +239,19 @@ class KDAParallelVerify:
             self.kernel = kernel = VerifyKernel(layout)
         batch, tokens = indices.shape[0], q.shape[1]
         packed = q.stride(1) == VERIFY_QKV_PROJECTIONS * self.heads * HEAD_DIM
-        key = VerifyCompileKey(batch, packed, indices.stride(0), raw_g.stride(1), lower_bound is not None)
+        replay = record_indices is not None and replay_commit_lens is not None
+        if replay and (
+            record_indices.shape != (batch,)
+            or replay_commit_lens.shape != (batch,)
+            or record_indices.dtype != torch.int32
+            or replay_commit_lens.dtype != torch.int32
+            or record_indices.device != self.device
+            or replay_commit_lens.device != self.device
+        ):
+            return None
+        key = VerifyCompileKey(
+            batch, packed, indices.stride(0), raw_g.stride(1), lower_bound is not None, replay
+        )
         executor = kernel.executor(key)
         if executor is None:
             return None
@@ -260,15 +279,17 @@ class KDAParallelVerify:
             a_log,
             bias.view(self.heads, HEAD_DIM),
             state_flat,
-            correction[:batch],
-            kg[:batch],
+            correction,
+            kg,
             out,
-            decay[:batch],
-            normalized_key[:batch],
+            decay,
+            normalized_key,
             starts,
             indices,
             probes[: cores * VERIFY_SUBCORES],
             projected[: cores * VERIFY_SUBCORES],
+            (record_indices[:batch] if replay else indices),
+            (replay_commit_lens[:batch] if replay else indices),
             lower_bound or 0.0,
             NULL_BLOCK_ID,
         )
@@ -346,6 +367,8 @@ def _launch_kda_recoverssm_verify(
     out: torch.Tensor,
     decay_cache: torch.Tensor | None = None,
     normalized_key_cache: torch.Tensor | None = None,
+    record_indices: torch.Tensor | None = None,
+    replay_commit_lens: torch.Tensor | None = None,
     *,
     owner: KDAParallelVerify,
 ) -> torch.Tensor | None:
@@ -373,6 +396,8 @@ def _launch_kda_recoverssm_verify(
         out,
         decay_cache,
         normalized_key_cache,
+        record_indices,
+        replay_commit_lens,
     )
 
 
@@ -418,6 +443,20 @@ def register_kda_verify(layers: Mapping[str, Any], *, warmup: bool = True) -> No
             logger.warning_once("TileLang KDA Verify checkpoint layout is unsupported; using the existing verifier.")
         elif warmup:
             owner.register_warmup(layer.gate_lower_bound is not None)
+    if warmup:
+        _register_commit_warmup(layers)
+
+
+def _register_commit_warmup(layers: Mapping[str, Any]) -> None:
+    """Precompile the commit layout through the context that will launch it."""
+    from vllm_ascend.ops.triton.kda.recoverssm import KDARecoverSSMCommitContext
+
+    context = KDARecoverSSMCommitContext.find_for_layers(list(layers.values()))
+    if context is None:
+        return
+    if not context.prepare_tilelang_commit(register=False):
+        return
+    context.register_tilelang_commit_warmup()
 
 
 def kda_recoverssm_verify(
@@ -439,6 +478,8 @@ def kda_recoverssm_verify(
     out: torch.Tensor | None = None,
     decay_cache: torch.Tensor,
     normalized_key_cache: torch.Tensor,
+    record_indices: torch.Tensor | None = None,
+    replay_commit_lens: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Verify with the prepared worker backend or the Triton fallback.
 
@@ -464,6 +505,11 @@ def kda_recoverssm_verify(
         spec_query_len,
     )
     owner = getattr(correction_cache, VERIFY_OWNER_ATTRIBUTE, None)
+    if record_indices is None and replay_commit_lens is None:
+        context = _find_replay_context(checkpoint_state)
+        if context is not None and context.replay_staged:
+            record_indices = context.replay_rows
+            replay_commit_lens = context.replay_lens
     if owner is not None:
         if out is None:
             out = owner.output(v)
@@ -473,6 +519,8 @@ def kda_recoverssm_verify(
                 out=out,
                 decay_cache=decay_cache,
                 normalized_key_cache=normalized_key_cache,
+                record_indices=record_indices,
+                replay_commit_lens=replay_commit_lens,
                 owner=owner,
             )
             if result is not None:
@@ -482,6 +530,8 @@ def kda_recoverssm_verify(
         out=out,
         decay_cache=decay_cache,
         normalized_key_cache=normalized_key_cache,
+        record_indices=record_indices,
+        replay_commit_lens=replay_commit_lens,
     )
 
 
@@ -759,6 +809,8 @@ def _make_kda_verify_kernel(
     packed_qkv: bool = False,
     index_stride: int = 1,
     gate_token_stride: int = 0,
+    use_replay: bool = False,
+    record_capacity: int = 0,
 ):
     import tilelang.ascend.language as T
 
@@ -861,6 +913,7 @@ def _make_kda_verify_kernel(
         ],
     )
     total_tokens = T.dynamic("total_tokens")
+    record_rows = record_capacity or batch_size
 
     @T.prim_func
     def kda_recoverssm_verify_cube(
@@ -876,15 +929,17 @@ def _make_kda_verify_kernel(
         a_log_ptr: T.Tensor((num_heads,), "float32"),  # type: ignore[valid-type]
         dt_bias_ptr: T.Tensor((num_heads, HEAD_DIM), "float32"),  # type: ignore[valid-type]
         checkpoint_ptr: T.Tensor((state_total_rows, HEAD_DIM), "float32"),  # type: ignore[valid-type]
-        correction_ptr: T.Tensor((batch_size, num_heads, window_size, HEAD_DIM), "float32"),  # type: ignore[valid-type]
-        key_gate_ptr: T.Tensor((batch_size, num_heads, window_size, 2 * HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
+        correction_ptr: T.Tensor((record_rows, num_heads, window_size, HEAD_DIM), "float32"),  # type: ignore[valid-type]
+        key_gate_ptr: T.Tensor((record_rows, num_heads, window_size, 2 * HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
         out_ptr: T.Tensor((1, total_tokens, num_heads, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
-        decay_ptr: T.Tensor((batch_size, num_heads, window_size, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
-        normalized_key_ptr: T.Tensor((batch_size, num_heads, window_size, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
+        decay_ptr: T.Tensor((record_rows, num_heads, window_size, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
+        normalized_key_ptr: T.Tensor((record_rows, num_heads, window_size, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
         query_start_ptr: T.Tensor((batch_size + 1,), "int32"),  # type: ignore[valid-type]
         state_indices_ptr: T.StridedTensor((batch_size,), (index_stride,), "int32"),  # type: ignore[valid-type]
         probe_workspace_ptr: T.Tensor((actual_aic * 2, 2, PROBE_ROWS, HEAD_DIM), "float32"),  # type: ignore[valid-type]
         projection_workspace_ptr: T.Tensor((actual_aic * 2, 2, PROBE_ROWS, HEAD_DIM), "float32"),  # type: ignore[valid-type]
+        replay_rows_ptr: T.StridedTensor((batch_size,), (1,), "int32"),  # type: ignore[valid-type]
+        replay_lens_ptr: T.StridedTensor((batch_size,), (1,), "int32"),  # type: ignore[valid-type]
         lower_bound: T.float32,
         null_block_id: T.int32,
     ):
@@ -938,6 +993,13 @@ def _make_kda_verify_kernel(
             beta_cur = T.alloc_shared((16,), "float32")
             decay_bf = T.alloc_shared((window_size, HEAD_DIM), "bfloat16")
             key_bf = T.alloc_shared((window_size, HEAD_DIM), "bfloat16")
+            if use_replay:
+                replay_rows_ub = T.alloc_shared((batch_size,), "int32")
+                replay_lens_ub = T.alloc_shared((batch_size,), "int32")
+                state_fold = T.alloc_shared((HEAD_DIM, HEAD_DIM), "float32")
+                correction_fold = T.alloc_shared((window_size, HEAD_DIM), "float32")
+                decay_fold = T.alloc_shared((window_size, HEAD_DIM), "bfloat16")
+                normalized_key_fold = T.alloc_shared((window_size, HEAD_DIM), "bfloat16")
             s_args = T.alloc_shared((16,), "float32")
             s_meta = T.alloc_shared((16,), "int32")
             my_pairs = base_pairs if rem_pairs == 0 else base_pairs + T.if_then_else(cube_id < rem_pairs, 1, 0)
@@ -950,6 +1012,12 @@ def _make_kda_verify_kernel(
                 # FIX completion releases each accumulator before the next GEMM.
                 T.ascend_set_flag("FIX_M", 0)
                 T.ascend_set_flag("FIX_M", 1)
+                if use_replay:
+                    for fold_done in T.serial(my_pairs):
+                        if fold_done % 2 == 0:
+                            T.ascend_cross_core_wait_flag(2, "PIPE_V_MTE2", 0)
+                        else:
+                            T.ascend_cross_core_wait_flag(2, "PIPE_V_MTE2", 1)
                 pt0_0 = 2 * pair_start
                 ps0_0 = state_indices_ptr[pt0_0 // num_heads]
                 if ps0_0 > null_block_id:
@@ -1139,6 +1207,63 @@ def _make_kda_verify_kernel(
                 _exp(a_exp_all_ub, a_all_ub)
                 T.ascend_set_flag("V_S", 0)
                 T.ascend_wait_flag("V_S", 0)
+                if use_replay:
+                    T.copy(replay_rows_ptr[0:batch_size], replay_rows_ub[0:batch_size])
+                    T.copy(replay_lens_ptr[0:batch_size], replay_lens_ub[0:batch_size])
+                    T.ascend_set_flag("MTE2_V", 7)
+                    T.ascend_wait_flag("MTE2_V", 7)
+                    for fold_step in T.serial(my_pairs):
+                        fold_slot = fold_step % 2
+                        fold_tid = 2 * (pair_start + fold_step) + vector_id
+                        if even_tasks or fold_tid < total_tasks:
+                            fold_request = fold_tid // num_heads
+                            fold_head = fold_tid % num_heads
+                            fold_page = state_indices_ptr[fold_request]
+                            fold_record = replay_rows_ub[fold_request]
+                            fold_len = replay_lens_ub[fold_request]
+                            if fold_page > null_block_id and fold_record >= 0 and fold_len > 0:
+                                T.copy(
+                                    decay_ptr[fold_record, fold_head, 0:window_size, 0:HEAD_DIM],
+                                    decay_fold,
+                                )
+                                T.copy(
+                                    normalized_key_ptr[fold_record, fold_head, 0:window_size, 0:HEAD_DIM],
+                                    normalized_key_fold,
+                                )
+                                T.copy(
+                                    correction_ptr[fold_record, fold_head, 0:window_size, 0:HEAD_DIM],
+                                    correction_fold,
+                                )
+                                fold_state_row = fold_page * state_row_stride + fold_head * HEAD_DIM
+                                T.copy(checkpoint_ptr[fold_state_row : fold_state_row + HEAD_DIM, 0:HEAD_DIM], state_fold)
+                                # The forward recurrence equals the Triton reverse accumulation:
+                                # S <- S * decay[pos] + correction[pos] outer key[pos].
+                                state_fold_flat = T.reshape(state_fold, (HEAD_DIM * HEAD_DIM,))
+                                key_fold_flat = T.reshape(normalized_key_fold, (window_size * HEAD_DIM,))
+                                decay_fold_flat = T.reshape(decay_fold, (window_size * HEAD_DIM,))
+                                correction_fold_flat = T.reshape(correction_fold, (window_size * HEAD_DIM,))
+                                for pos in T.serial(window_size):
+                                    if pos < fold_len:
+                                        with T.SimtVF(threads=SIMT_THREADS):
+                                            for i in T.Parallel(HEAD_DIM * HEAD_DIM):
+                                                v = i // HEAD_DIM
+                                                k = i % HEAD_DIM
+                                                state_fold_flat[i] = state_fold_flat[i] * T.Cast(
+                                                    "float32", decay_fold_flat[pos * HEAD_DIM + k]
+                                                ) + correction_fold_flat[pos * HEAD_DIM + v] * T.Cast(
+                                                    "float32", key_fold_flat[pos * HEAD_DIM + k]
+                                                )
+                                T.ascend_set_flag("V_MTE3", 8)
+                                T.ascend_wait_flag("V_MTE3", 8)
+                                T.ascend_set_flag("V_MTE3", 8)
+                                T.ascend_wait_flag("V_MTE3", 8)
+                                T.copy(state_fold, checkpoint_ptr[fold_state_row : fold_state_row + HEAD_DIM, 0:HEAD_DIM])
+                                T.ascend_set_flag("MTE3_V", 8)
+                                T.ascend_wait_flag("MTE3_V", 8)
+                        if fold_slot == 0:
+                            T.ascend_cross_core_set_flag(2, "PIPE_V_MTE2", 0)
+                        else:
+                            T.ascend_cross_core_set_flag(2, "PIPE_V_MTE2", 1)
                 for step in T.serial(my_pairs + 1):
                     if step < my_pairs:
                         cur_slot = step % 2
@@ -1150,6 +1275,9 @@ def _make_kda_verify_kernel(
                             current_page = state_indices_ptr[current_request]
                             current_start = query_start_ptr[current_request]
                             current_length = query_start_ptr[current_request + 1] - current_start
+                            current_record = current_request
+                            if use_replay:
+                                current_record = replay_rows_ub[current_request]
                             if current_page > null_block_id:
                                 s_args[0] = a_exp_all_ub[current_head]
                                 if cur_slot == 0:
@@ -1189,14 +1317,14 @@ def _make_kda_verify_kernel(
                                 T.ascend_wait_flag("V_MTE3", 0)
                                 if current_length == window_size:
                                     T.copy(
-                                        k_out_bf, key_gate_ptr[current_request, current_head, 0:window_size, 0:HEAD_DIM]
+                                        k_out_bf, key_gate_ptr[current_record, current_head, 0:window_size, 0:HEAD_DIM]
                                     )
                                 else:
                                     for t in T.serial(window_size):
                                         if t < current_length:
                                             T.copy(
                                                 k_out_bf[t, 0:HEAD_DIM],
-                                                key_gate_ptr[current_request, current_head, t, 0:HEAD_DIM],
+                                                key_gate_ptr[current_record, current_head, t, 0:HEAD_DIM],
                                             )
                                 T.ascend_set_flag("MTE3_V", 0)
                         if step + 1 < my_pairs:
@@ -1385,14 +1513,14 @@ def _make_kda_verify_kernel(
                                 if current_length == window_size:
                                     T.copy(
                                         decay_bf,
-                                        decay_ptr[current_request, current_head, 0:window_size, 0:HEAD_DIM],
+                                        decay_ptr[current_record, current_head, 0:window_size, 0:HEAD_DIM],
                                     )
                                 else:
                                     for t in T.serial(window_size):
                                         if t < current_length:
                                             T.copy(
                                                 decay_bf[t, 0:HEAD_DIM],
-                                                decay_ptr[current_request, current_head, t, 0:HEAD_DIM],
+                                                decay_ptr[current_record, current_head, t, 0:HEAD_DIM],
                                             )
                                 _cast(key_bf, k_hat, window_size * HEAD_DIM)
                                 T.ascend_set_flag("V_MTE3", 6)
@@ -1400,14 +1528,14 @@ def _make_kda_verify_kernel(
                                 if current_length == window_size:
                                     T.copy(
                                         key_bf,
-                                        normalized_key_ptr[current_request, current_head, 0:window_size, 0:HEAD_DIM],
+                                        normalized_key_ptr[current_record, current_head, 0:window_size, 0:HEAD_DIM],
                                     )
                                 else:
                                     for t in T.serial(window_size):
                                         if t < current_length:
                                             T.copy(
                                                 key_bf[t, 0:HEAD_DIM],
-                                                normalized_key_ptr[current_request, current_head, t, 0:HEAD_DIM],
+                                                normalized_key_ptr[current_record, current_head, t, 0:HEAD_DIM],
                                             )
                                 T.ascend_set_flag("MTE3_V", 3)
                             else:
@@ -1458,6 +1586,9 @@ def _make_kda_verify_kernel(
                             if previous_page > null_block_id:
                                 previous_start = query_start_ptr[previous_request]
                                 previous_length = query_start_ptr[previous_request + 1] - previous_start
+                                previous_record = previous_request
+                                if use_replay:
+                                    previous_record = replay_rows_ub[previous_request]
                                 T.ascend_wait_flag("V_MTE2", 1)
                                 T.copy(
                                     projection_workspace_ptr[
@@ -1541,14 +1672,14 @@ def _make_kda_verify_kernel(
                                 T.ascend_wait_flag("V_MTE3", 2)
                                 if previous_length == window_size:
                                     T.copy(
-                                        c_ub, correction_ptr[previous_request, previous_head, 0:window_size, 0:HEAD_DIM]
+                                        c_ub, correction_ptr[previous_record, previous_head, 0:window_size, 0:HEAD_DIM]
                                     )
                                 else:
                                     for t in T.serial(window_size):
                                         if t < previous_length:
                                             T.copy(
                                                 c_ub[t, 0:HEAD_DIM],
-                                                correction_ptr[previous_request, previous_head, t, 0:HEAD_DIM],
+                                                correction_ptr[previous_record, previous_head, t, 0:HEAD_DIM],
                                             )
                                 T.ascend_wait_flag("V_MTE3", 3)
                                 if previous_length == window_size:
