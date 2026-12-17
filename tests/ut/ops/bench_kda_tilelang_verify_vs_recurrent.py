@@ -8,10 +8,10 @@ runs by default, on identical inputs and in the same timing loop.
 same card as a same-algorithm reference; it is forced through a workspace and
 is not the A5 baseline.
 
-Accuracy is judged against an independent FP64 token recurrence under the
-mixed-tolerance rule of the Kimi Verify e2e test, so no Triton path is used as
-the reference. The recurrent result against that reference also shows whether
-the reference matches the production formula.
+Accuracy is judged only between the TileLang kernel and an independent FP64
+token recurrence under the mixed-tolerance rule of the Kimi Verify e2e test.
+The Triton paths are timing baselines only. The production path is run once
+against the reference to confirm that the recurrence matches the GLM formula.
 
 Run on one Ascend 950 NPU:
 
@@ -256,20 +256,20 @@ def main():
         if _run_tilelang(owner, inputs, tilelang_outputs) is None:
             raise SystemExit(f"case {case}: TileLang path rejected the inputs; check GLMParallelVerify._eligible")
         _run_triton(inputs, recurrent_outputs, window, None)
-        if staged_outputs is not None:
-            _run_triton(inputs, staged_outputs, window, workspace)
         torch.npu.synchronize()
         if not torch.equal(checkpoint, checkpoint_before):
             raise SystemExit(f"case {case}: a Verify path modified the checkpoint")
         print(f"   golden (FP64) checks, case {case}:", flush=True)
-        paths = (("tilelang", tilelang_outputs), ("recurrent", recurrent_outputs), ("staged", staged_outputs))
-        for label, outputs in paths:
-            if outputs is None:
-                continue
-            report, passed = _check_outputs(outputs, inputs, golden_out, golden_records)
-            print(f"     {label:>9}: {report}", flush=True)
-            passed_count, total = tally.get(label, (0, 0))
-            tally[label] = (passed_count + passed, total + 1)
+        report, passed = _check_outputs(tilelang_outputs, inputs, golden_out, golden_records)
+        print(f"     tilelang: {report}", flush=True)
+        passed_count, total = tally.get("tilelang", (0, 0))
+        tally["tilelang"] = (passed_count + passed, total + 1)
+        # The production path is not an accuracy target; it only proves that
+        # the FP64 recurrence implements the same formula as the GLM kernels.
+        sanity, formula_ok = _check_outputs(recurrent_outputs, inputs, golden_out, golden_records)
+        if not formula_ok:
+            raise SystemExit(f"case {case}: the FP64 reference does not match the production path: {sanity}")
+        print("     reference formula confirmed by the production path", flush=True)
 
         accepted = 0
 
