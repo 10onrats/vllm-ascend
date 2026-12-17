@@ -101,7 +101,7 @@ def probe(name: str, torch_dtype, device):
         print(f"[{name}] launch FAILED: {type(error).__name__}: {error}", flush=True)
         return
     expected = a.cpu().double() @ b.cpu().double().T
-    max_error = (c.double().cpu() - expected).abs().max().item()
+    max_error = (c.cpu().double() - expected).abs().max().item()
     for _ in range(WARMUP):
         kernel(a, b, c)
     torch.npu.synchronize()
