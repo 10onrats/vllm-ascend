@@ -104,18 +104,21 @@ def _make_commit_jit() -> Any:
                         T.ascend_wait_flag("MTE2_V", slot)
                         # S <- S * decay[pos] + correction[pos] outer key[pos],
                         # the Triton commit's forward recurrence over the
-                        # accepted prefix. T.Parallel opens its own SimtVF
-                        # region here in the kernel body, like the verify kernel.
+                        # accepted prefix. The T.Parallel fold needs its own
+                        # SimtVF region, while the sync flags and DMA copies
+                        # must stay outside it: a simt_vf function can only
+                        # call simt_callee functions on Ascend.
                         for pos in T.serial(window):
                             if pos < count:
-                                for i in T.Parallel(HEAD_DIM * HEAD_DIM):
-                                    v = i // HEAD_DIM
-                                    k = i % HEAD_DIM
-                                    state_ub[slot, v, k] = state_ub[slot, v, k] * T.Cast(
-                                        "float32", decay_ub[slot, pos, k]
-                                    ) + correction_ub[slot, pos, v] * T.Cast(
-                                        "float32", key_ub[slot, pos, k]
-                                    )
+                                with T.SimtVF(threads=key.threads):
+                                    for i in T.Parallel(HEAD_DIM * HEAD_DIM):
+                                        v = i // HEAD_DIM
+                                        k = i % HEAD_DIM
+                                        state_ub[slot, v, k] = state_ub[slot, v, k] * T.Cast(
+                                            "float32", decay_ub[slot, pos, k]
+                                        ) + correction_ub[slot, pos, v] * T.Cast(
+                                            "float32", key_ub[slot, pos, k]
+                                        )
                         T.ascend_set_flag("V_MTE3", slot)
                         T.ascend_wait_flag("V_MTE3", slot)
                         dst_row = dst * row_stride + head * HEAD_DIM
