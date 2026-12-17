@@ -43,6 +43,7 @@ class VerifyLayout:
     window: int
     state_row_stride: int
     cube_cores: int
+    record_capacity: int
 
 
 @dataclass(frozen=True)
@@ -90,7 +91,7 @@ class VerifyKernel(AscendTileLangJitKernel[VerifyCompileKey]):
                 index_stride=key.index_stride,
                 gate_token_stride=key.gate_stride,
             use_replay=key.replay,
-            record_capacity=self.capacity,
+            record_capacity=layout.record_capacity,
             )
             self._compiled_cache[key] = tilelang.compile(
                 primitive,
@@ -181,7 +182,14 @@ class KDAParallelVerify:
         # The reference's scalar row arithmetic uses signed 32-bit indices.
         if rows > MAX_INDEX:
             return None
-        return VerifyLayout(self.device, self.heads, self.window, state.stride(0) // HEAD_DIM, self.cube_cores)
+        return VerifyLayout(
+            self.device,
+            self.heads,
+            self.window,
+            state.stride(0) // HEAD_DIM,
+            self.cube_cores,
+            self.capacity,
+        )
 
     def bind(self, state: torch.Tensor, kernels: dict[VerifyLayout, VerifyKernel]) -> None:
         layout = self.layout(state)
