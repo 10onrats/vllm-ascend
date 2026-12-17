@@ -129,6 +129,7 @@ class KDAParallelVerify:
         # All head counts and request capacities can share this allocation.
         self._workspace()
         self._output_buffer()
+        self._replay_placeholder()
 
     def _output_buffer(self) -> torch.Tensor:
         return current_workspace_manager().get_persistent_resource(
