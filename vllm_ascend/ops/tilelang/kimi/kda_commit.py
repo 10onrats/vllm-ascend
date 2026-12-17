@@ -64,7 +64,7 @@ def _make_commit_jit() -> Any:
         K: T.Tensor((capacity, heads, window, HEAD_DIM), "bfloat16")  # type: ignore[no-redef]
         D: T.Tensor((capacity, heads, window, HEAD_DIM), "bfloat16")  # type: ignore[no-redef]
         PageIds: T.StridedTensor((ni,), (index_stride,), "int32")  # type: ignore[no-redef]
-        P: T.Tensor((PLAN_ROWS * capacity,), "int32")  # type: ignore[no-redef]
+        P: T.Tensor((PLAN_ROWS, capacity), "int32")  # type: ignore[no-redef]
         tasks = batch * heads
         with T.Kernel(block_cap) as block:  # noqa: SIM117 - preserve nested TileLang scopes
             state_ub = T.alloc_shared((DMA_SLOTS, HEAD_DIM, HEAD_DIM), "float32")
@@ -155,7 +155,7 @@ class KDACommitJitKernel(AscendTileLangJitKernel[CommitKey]):
             "normalized_key": make_tilelang_warmup_tensor(torch.bfloat16, records),
             "decay": make_tilelang_warmup_tensor(torch.bfloat16, records),
             "page_ids": make_tilelang_warmup_tensor(torch.int32, WARMUP_ELEMENTS),
-            "plan": make_tilelang_warmup_tensor(torch.int32, PLAN_ROWS * compile_key.capacity),
+            "plan": make_tilelang_warmup_tensor(torch.int32, PLAN_ROWS, compile_key.capacity),
             "batch": 1,
             "pages": 2,
         }
