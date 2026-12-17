@@ -1291,9 +1291,6 @@ def _make_kda_verify_kernel(
                             current_page = state_indices_ptr[current_request]
                             current_start = query_start_ptr[current_request]
                             current_length = query_start_ptr[current_request + 1] - current_start
-                            current_record = current_request
-                            if use_replay:
-                                current_record = replay_rows_ub[current_request]
                             if current_page > null_block_id:
                                 s_args[0] = a_exp_all_ub[current_head]
                                 if cur_slot == 0:
@@ -1333,14 +1330,25 @@ def _make_kda_verify_kernel(
                                 T.ascend_wait_flag("V_MTE3", 0)
                                 if current_length == window_size:
                                     T.copy(
-                                        k_out_bf, key_gate_ptr[current_record, current_head, 0:window_size, 0:HEAD_DIM]
+                                        k_out_bf,
+                                        key_gate_ptr[
+                                            replay_rows_ub[current_request] if use_replay else current_request,
+                                            current_head,
+                                            0:window_size,
+                                            0:HEAD_DIM,
+                                        ],
                                     )
                                 else:
                                     for t in T.serial(window_size):
                                         if t < current_length:
                                             T.copy(
                                                 k_out_bf[t, 0:HEAD_DIM],
-                                                key_gate_ptr[current_record, current_head, t, 0:HEAD_DIM],
+                                                key_gate_ptr[
+                                                    replay_rows_ub[current_request] if use_replay else current_request,
+                                                    current_head,
+                                                    t,
+                                                    0:HEAD_DIM,
+                                                ],
                                             )
                                 T.ascend_set_flag("MTE3_V", 0)
                         if step + 1 < my_pairs:
@@ -1474,9 +1482,6 @@ def _make_kda_verify_kernel(
                             current_page = state_indices_ptr[current_request]
                             current_start = query_start_ptr[current_request]
                             current_length = query_start_ptr[current_request + 1] - current_start
-                            current_record = current_request
-                            if use_replay:
-                                current_record = replay_rows_ub[current_request]
                             if current_page > null_block_id:
                                 T.ascend_wait_flag("MTE3_V", 1)
                                 T.ascend_wait_flag("MTE3_V", 3)
@@ -1532,14 +1537,24 @@ def _make_kda_verify_kernel(
                                 if current_length == window_size:
                                     T.copy(
                                         decay_bf,
-                                        decay_ptr[current_record, current_head, 0:window_size, 0:HEAD_DIM],
+                                        decay_ptr[
+                                            replay_rows_ub[current_request] if use_replay else current_request,
+                                            current_head,
+                                            0:window_size,
+                                            0:HEAD_DIM,
+                                        ],
                                     )
                                 else:
                                     for t in T.serial(window_size):
                                         if t < current_length:
                                             T.copy(
                                                 decay_bf[t, 0:HEAD_DIM],
-                                                decay_ptr[current_record, current_head, t, 0:HEAD_DIM],
+                                                decay_ptr[
+                                                    replay_rows_ub[current_request] if use_replay else current_request,
+                                                    current_head,
+                                                    t,
+                                                    0:HEAD_DIM,
+                                                ],
                                             )
                                 _cast(key_bf, k_hat, window_size * HEAD_DIM)
                                 T.ascend_set_flag("V_MTE3", 6)
@@ -1547,14 +1562,24 @@ def _make_kda_verify_kernel(
                                 if current_length == window_size:
                                     T.copy(
                                         key_bf,
-                                        normalized_key_ptr[current_record, current_head, 0:window_size, 0:HEAD_DIM],
+                                        normalized_key_ptr[
+                                            replay_rows_ub[current_request] if use_replay else current_request,
+                                            current_head,
+                                            0:window_size,
+                                            0:HEAD_DIM,
+                                        ],
                                     )
                                 else:
                                     for t in T.serial(window_size):
                                         if t < current_length:
                                             T.copy(
                                                 key_bf[t, 0:HEAD_DIM],
-                                                normalized_key_ptr[current_record, current_head, t, 0:HEAD_DIM],
+                                                normalized_key_ptr[
+                                                    replay_rows_ub[current_request] if use_replay else current_request,
+                                                    current_head,
+                                                    t,
+                                                    0:HEAD_DIM,
+                                                ],
                                             )
                                 T.ascend_set_flag("MTE3_V", 3)
                             else:
