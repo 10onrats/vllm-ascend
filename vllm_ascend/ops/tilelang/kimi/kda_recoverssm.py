@@ -222,6 +222,11 @@ class KDAParallelVerify:
             )
         )
 
+    def register_warmup_keys(self, keys) -> None:
+        """Register just the keys a benchmark will actually launch."""
+        if self.kernel is not None and keys:
+            self.kernel.register_warmup(tuple(dict.fromkeys(keys)))
+
     def __call__(
         self,
         q,
@@ -443,7 +448,7 @@ def prepare_kda_verify(layers: Sequence[object]) -> None:
             setattr(correction, VERIFY_OWNER_ATTRIBUTE, KDAParallelVerify(capacity, heads, window, correction.device))
 
 
-def register_kda_verify(layers: Mapping[str, Any], *, warmup: bool = True) -> None:
+def register_kda_verify(layers: Mapping[str, Any], *, warmup: bool = True, keys=None) -> None:
     """Bind final KV layouts and register keys in the worker's active window."""
     kernels: dict[VerifyLayout, VerifyKernel] = {}
     for layer in layers.values():
@@ -457,9 +462,11 @@ def register_kda_verify(layers: Mapping[str, Any], *, warmup: bool = True) -> No
         owner.bind(cache[1], kernels)
         if owner.kernel is None:
             logger.warning_once("TileLang KDA Verify checkpoint layout is unsupported; using the existing verifier.")
+        elif keys is not None:
+            owner.register_warmup_keys(keys)
         elif warmup:
             owner.register_warmup(layer.gate_lower_bound is not None)
-    if warmup:
+    if warmup and keys is None:
         _register_commit_warmup(layers)
 
 

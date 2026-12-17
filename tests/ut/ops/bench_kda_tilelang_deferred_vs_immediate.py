@@ -49,12 +49,14 @@ from torch_npu.profiler import (
 )
 
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
 
 import vllm_ascend.ops.triton.kda.recoverssm as recoverssm_module
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.ops.tilelang.kimi import kda_recoverssm as tilelang_verify
+from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import VerifyCompileKey
 from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import kda_recoverssm_verify as tilelang_verify_call
 from vllm_ascend.ops.triton.kda.recoverssm import (
     KDARecoverSSMCommitContext,
@@ -274,7 +276,24 @@ def build_case(shape: tuple, pattern: str, label: str) -> Case:
     )
     if label == "tilelang":
         tilelang_verify.prepare_kda_verify(layers)
-        tilelang_verify.register_kda_verify({str(index): layer for index, layer in enumerate(layers)})
+        # Warm only the keys this case launches: full warmup would compile
+        # every (batch, stride, replay) combination for 20+ minutes.
+        heads_dim = heads * 128
+        keys = [
+            VerifyCompileKey(batch, True, indices.stride(0), heads_dim, True, replay)
+            for replay in (False, True)
+        ]
+        registry = JitWarmupRegistry(None)
+        with registry.activate():
+            tilelang_verify.register_kda_verify(
+                {str(index): layer for index, layer in enumerate(layers)}, keys=keys
+            )
+        registry.warmup()
+        # Compile the commit kernel eagerly so its one-time TileLang build
+        # does not land inside the measured executions.
+        context.prepare_tilelang_commit()
+        context.register_tilelang_commit_warmup()
+        context._tilelang_commit_key(indices.stride(0))
     return Case(
         label=label,
         layers=layers,
