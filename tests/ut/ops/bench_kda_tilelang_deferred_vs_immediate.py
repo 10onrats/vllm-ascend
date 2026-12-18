@@ -494,6 +494,8 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
             deadline = time.perf_counter() + args.settle
             while time.perf_counter() < deadline:
                 case.step()
+                if args.sync_steps:
+                    torch.npu.synchronize()
             torch.npu.synchronize()
             if not all(torch.isfinite(output).all().item() for output in case.outputs):
                 raise RuntimeError(
@@ -562,6 +564,11 @@ def parse_args() -> argparse.Namespace:
         "--only",
         choices=["immediate", "tilelang"],
         help="run a single path to isolate a kernel or a driver problem",
+    )
+    parser.add_argument(
+        "--sync-steps",
+        action="store_true",
+        help="synchronize after every settle step so an aicore fault names its stage",
     )
     return parser.parse_args()
 
