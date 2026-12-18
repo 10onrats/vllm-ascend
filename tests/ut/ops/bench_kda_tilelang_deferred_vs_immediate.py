@@ -505,7 +505,9 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
                 finite = torch.isfinite(output)
                 if not bool(finite.all().item()):
                     values = output[~finite].flatten()
-                    bad_index = torch.nonzero(~finite)[0]
+                    bad_index = torch.nonzero(~finite)
+                    tokens = sorted({int(index[1]) for index in bad_index})
+                    heads = sorted({int(index[2]) for index in bad_index})
                     bad.append(
                         (
                             layer,
@@ -514,6 +516,8 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
                             bool(torch.isinf(values).any().item()),
                             values[:4].tolist(),
                             bad_index[:4].tolist(),
+                            tokens,
+                            heads,
                         )
                     )
             if bad:
