@@ -146,7 +146,16 @@ class Case:
             self.launch_verify_layer(layer)
 
     def commit(self) -> None:
-        self.context.commit(self.counts, self.indices, self.starts)
+        # The stock path is the comparison baseline: keep its Triton commit
+        # even on Ascend 950, where the framework would otherwise upgrade it
+        # to the TileLang commit for every context.
+        saved = recoverssm_module.HAS_TILELANG
+        if self.label == "immediate":
+            recoverssm_module.HAS_TILELANG = False
+        try:
+            self.context.commit(self.counts, self.indices, self.starts)
+        finally:
+            recoverssm_module.HAS_TILELANG = saved
 
     def stage(self) -> None:
         if self.label == "tilelang":
