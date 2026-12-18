@@ -114,7 +114,6 @@ def acceptance_counts(pattern: str, batch: int, spec_query_len: int) -> list[int
 
 @dataclass
 class Case:
-    defer: bool = True
     label: str
     layers: list
     context: Any
@@ -123,6 +122,7 @@ class Case:
     counts: torch.Tensor
     outputs: list
     resets: list
+    defer: bool = True
     # Deferred-only steady state: the gate consumed the plan in the last
     # warmup step, so measured executions restore it from this snapshot.
     plan: tuple[torch.Tensor, ...] | None = field(default=None, repr=False)
