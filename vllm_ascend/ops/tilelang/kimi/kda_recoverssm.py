@@ -1049,9 +1049,9 @@ def _make_kda_verify_kernel(
                 if use_replay:
                     for fold_done in T.serial(my_pairs):
                         if fold_done % 2 == 0:
-                            T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 2)
+                            T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 4)
                         else:
-                            T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 3)
+                            T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 5)
                 pt0_0 = 2 * pair_start
                 ps0_0 = state_indices_ptr[pt0_0 // num_heads]
                 if ps0_0 > null_block_id:
@@ -1275,6 +1275,8 @@ def _make_kda_verify_kernel(
                                 )
                                 fold_state_row = fold_page * state_row_stride + fold_head * HEAD_DIM
                                 T.copy(checkpoint_ptr[fold_state_row : fold_state_row + HEAD_DIM, 0:HEAD_DIM], state_fold)
+                                T.ascend_set_flag("MTE2_V", 6)
+                                T.ascend_wait_flag("MTE2_V", 6)
                                 # The forward recurrence equals the Triton reverse accumulation:
                                 # S <- S * decay[pos] + correction[pos] outer key[pos].
                                 state_fold_flat = T.reshape(state_fold, (HEAD_DIM * HEAD_DIM,))
@@ -1300,9 +1302,12 @@ def _make_kda_verify_kernel(
                                 T.ascend_set_flag("MTE3_V", 8)
                                 T.ascend_wait_flag("MTE3_V", 8)
                         if fold_slot == 0:
-                            T.ascend_cross_core_set_flag(2, "PIPE_MTE2", 2)
+                            T.ascend_cross_core_set_flag(2, "PIPE_MTE2", 4)
                         else:
-                            T.ascend_cross_core_set_flag(2, "PIPE_MTE2", 3)
+                            T.ascend_cross_core_set_flag(2, "PIPE_MTE2", 5)
+                # Ids 2/3 belong to the Cube-to-Vector projection barrier; the
+                # fold handshake takes 4/5 so a Vector Y wait can never consume
+                # a fold token and read a projection the GEMM has not written.
                 for step in T.serial(my_pairs + 1):
                     if step < my_pairs:
                         cur_slot = step % 2
