@@ -114,6 +114,7 @@ def acceptance_counts(pattern: str, batch: int, spec_query_len: int) -> list[int
 
 @dataclass
 class Case:
+    defer: bool = True
     label: str
     layers: list
     context: Any
@@ -160,7 +161,7 @@ class Case:
             recoverssm_module.HAS_TILELANG = saved
 
     def stage(self) -> None:
-        if self.label == "tilelang":
+        if self.defer and self.label == "tilelang":
             # Identity slots, exactly what a pure speculative decode step
             # stages; the counts the previous commit deferred are the replay
             # lens the verify wrapper injects below.
@@ -193,7 +194,9 @@ class Case:
             layer.kv_cache[0].copy_(initial_conv)
 
 
-def build_case(shape: tuple, pattern: str, label: str, num_layers: int | None = None) -> Case:
+def build_case(
+    shape: tuple, pattern: str, label: str, num_layers: int | None = None, defer: bool = True
+) -> Case:
     batch, shape_layers, heads, key_dim, value_dim, spec_query_len = shape
     num_layers = num_layers or shape_layers
     if key_dim != value_dim:
@@ -312,6 +315,7 @@ def build_case(shape: tuple, pattern: str, label: str, num_layers: int | None = 
         if owner.kernel is None:
             raise RuntimeError("TileLang KDA verify layout was rejected; check the bench's record layouts")
     return Case(
+        defer=defer,
         label=label,
         layers=layers,
         context=context,
@@ -491,7 +495,7 @@ def _defer_all_batches():
 @torch.inference_mode()
 def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
     wanted = args.only.split(",") if args.only else ["immediate", "tilelang"]
-    cases = tuple(build_case(shape, pattern, label, args.layers) for label in wanted)
+    cases = tuple(build_case(shape, pattern, label, args.layers, not args.no_defer) for label in wanted)
     with _defer_all_batches():
         for case in cases:
             # Sustained real steps settle the frequency governor and put the
@@ -531,12 +535,12 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
                     f" {bad[:4]} replay_lens={lens[:8]} replay_rows={rows[:8]}"
                 )
         for case in cases:
-            if case.label == "tilelang":
+            if case.defer and case.label == "tilelang":
                 case.snapshot_plan()
 
     def queue_execution(case: Case) -> None:
         case.reset_state()
-        if case.label == "tilelang":
+        if case.defer and case.label == "tilelang":
             case.arm_replay()
         case.stage()
         case.launch_verify()
@@ -612,6 +616,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--shape",
         help="override the case as batch/layers/heads/window, e.g. 3/23/96/4",
+    )
+    parser.add_argument(
+        "--no-defer",
+        action="store_true",
+        help="measure TileLang verify and commit without the fused replay fold",
     )
     return parser.parse_args()
 
