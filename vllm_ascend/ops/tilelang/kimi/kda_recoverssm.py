@@ -25,8 +25,11 @@ BETA_ALIGNMENT = 16  # BF16 MTE rows start on a 32-byte UB boundary.
 HEAD_DIM = 128
 PROBE_ROWS = 16  # A Cube projection tile holds both Q and K probes for up to eight tokens.
 SIMT_THREADS = 128
-# UB->L1 ND->NZ scatter requires a 16-row multiple.
-FOLD_ROWS = 16
+# The checkpoint streams GM->UB->GM in FOLD_ROWS-row windows. Two windows
+# cover a task, and two task slots (four buffers) rotate so a load only waits
+# for the writeback of the task two iterations back.
+FOLD_ROWS = HEAD_DIM // 2
+FOLD_BUFFERS = 4
 
 VERIFY_SLOTS = 2
 VERIFY_SUBCORES = 2
@@ -92,8 +95,8 @@ class VerifyKernel(AscendTileLangJitKernel[VerifyCompileKey]):
                 packed_qkv=key.packed,
                 index_stride=key.index_stride,
                 gate_token_stride=key.gate_stride,
-            use_replay=key.replay,
-            record_capacity=layout.record_capacity,
+                use_replay=key.replay,
+                record_capacity=layout.record_capacity,
             )
             self._compiled_cache[key] = tilelang.compile(
                 primitive,
@@ -821,66 +824,270 @@ def _make_correction_solve_source(window_size: int) -> str:
 
 
 def _make_fold_source(window_size: int) -> str:
-    """Vector fold of one 16-row state window.
+    """Vector fold of one FOLD_ROWS-row state window with the decays pushed through.
 
-    S <- S * decay[pos] + correction[pos] outer key[pos]. Rows are independent
-    and k is contiguous, so each row folds as two 64-lane fp32 vectors. decay
-    and key are converted to fp32 in UB once per pair by the caller.
+    S <- S * D + sum_p c[p] outer n[p], where the caller already folded the
+    per-position decays into D = prod d and n[p] = key[p] * prod_{q>p} d[q]
+    (see _make_push_source). Rows are independent and k is contiguous, so each
+    row folds as two 64-lane fp32 vectors; D and n stay fp32 in UB.
+
+    The per-row coefficient c[p][row] has to reach all 64 lanes. Reading it
+    with a Scalar UB load serialized the whole fold on the UB->Scalar latency
+    (one load per row and position, 256 per window: the fold ran 3x slower
+    than the Triton commit it replaces). The broadcast therefore stays on the
+    V pipe: vdup builds the row's index vector once, vselr splats the
+    coefficient out of the preloaded correction vector, and vmula applies it
+    to both halves of the key row.
     """
     lines = [
         "{",
         "  __ubuf__ float* sp = (__ubuf__ float*)state_fold.data();",
-        "  __ubuf__ float* dp = (__ubuf__ float*)decay_fold_f32.data();",
-        "  __ubuf__ float* kp = (__ubuf__ float*)key_fold_f32.data();",
+        "  __ubuf__ float* dp = (__ubuf__ float*)push_D.data();",
+        "  __ubuf__ float* np = (__ubuf__ float*)key_fold.data();",
         "  __ubuf__ float* cp = (__ubuf__ float*)correction_fold.data();",
         "  __ubuf__ int32_t* mp = (__ubuf__ int32_t*)fold_meta.data();",
+        "  __ubuf__ float* zp = (__ubuf__ float*)fold_zero.data();",
         "  int fold_len = mp[0];",
         "  int row_base = mp[1];",
-        f"  float c_s[{window_size * FOLD_ROWS}];",
-        # The Scalar must not read the MTE2-loaded correction before it lands:
-        # the caller's wait only stalls the V pipe. Read after the full barrier.
-        "  pipe_barrier(PIPE_ALL);",
-        "#pragma unroll",
-        f"  for (int p = 0; p < {window_size}; ++p) {{",
-        "#pragma unroll",
-        f"    for (int r = 0; r < {FOLD_ROWS}; ++r) {{ c_s[p * {FOLD_ROWS} + r] = cp[p * {HEAD_DIM} + row_base + r]; }}",
-        "  }",
-        "  __VEC_SCOPE__ {",
-        "    auto pg32 = pset_b32(PAT_ALL);",
-        "    pto::RegTensor<float> vs0, vs1, vd0, vd1, vk0, vk1, vt0, vt1;",
     ]
+    for pos in range(window_size):
+        key_base = f"np + {pos * HEAD_DIM}" if pos else "np"
+        corr_base = f"cp + {pos * HEAD_DIM} + row_base" if pos else "cp + row_base"
+        # Dead positions read the zero buffer for both operands, so the row
+        # loop below stays straight-line: a branch inside it drains the V pipe
+        # at every join.
+        lines.extend(
+            [
+                f"  __ubuf__ float* kb{pos} = (fold_len > {pos}) ? ({key_base}) : zp;",
+                f"  __ubuf__ float* cb{pos} = (fold_len > {pos}) ? ({corr_base}) : zp;",
+            ]
+        )
+    lines.extend(
+        [
+            "__VEC_SCOPE__ {",
+            "    auto pg32 = pset_b32(PAT_ALL);",
+            "    pto::RegTensor<float> vs0, vs1, vd0, vd1;",
+            # The per-position keys and correction rows stay in registers
+            # across the row loop.
+            "    pto::RegTensor<float> "
+            + ", ".join(f"vn{pos}{half}" for pos in range(window_size) for half in (0, 1))
+            + ";",
+            "    pto::RegTensor<float> "
+            + ", ".join(f"vc{pos}" for pos in range(window_size))
+            + ";",
+            "    vlds(vd0, dp, 0, NORM);",
+            "    vlds(vd1, dp, 64, NORM);",
+        ]
+    )
     for pos in range(window_size):
         lines.extend(
             [
-                f"    if (fold_len > {pos}) {{",
-                f"      vlds(vd0, dp, {pos * HEAD_DIM}, NORM);",
-                f"      vlds(vd1, dp, {pos * HEAD_DIM + 64}, NORM);",
-                f"      vlds(vk0, kp, {pos * HEAD_DIM}, NORM);",
-                f"      vlds(vk1, kp, {pos * HEAD_DIM + 64}, NORM);",
+                f"    vlds(vn{pos}0, kb{pos}, 0, NORM);",
+                f"    vlds(vn{pos}1, kb{pos}, 64, NORM);",
+                f"    vlds(vc{pos}, cb{pos}, 0, NORM);",
             ]
         )
-        for r in range(FOLD_ROWS):
-            off = r * HEAD_DIM
-            scalar = f"c_s[{pos * FOLD_ROWS + r}]"
+    # vselr has no f32 variant, so the register gather reads the correction
+    # rows through their uint32 view. That is a register reinterpret, not a
+    # data movement, and it keeps the splat off the Scalar pipe.
+    for pos in range(window_size):
+        lines.append(f"    vector_u32 vcu{pos} = *(vector_u32*)(&vc{pos});")
+    for r in range(FOLD_ROWS):
+        off = r * HEAD_DIM
+        lines.extend(
+            [
+                f"    vlds(vs0, sp, {off}, NORM);",
+                f"    vlds(vs1, sp, {off + 64}, NORM);",
+                "    vmul(vs0, vs0, vd0, pg32, MODE_ZEROING);",
+                "    vmul(vs1, vs1, vd1, pg32, MODE_ZEROING);",
+                f"    vector_u32 vidx{r};",
+                f"    vdup(vidx{r}, (uint32_t){r}, pg32, MODE_ZEROING);",
+            ]
+        )
+        for pos in range(window_size):
             lines.extend(
                 [
-                    f"      vlds(vs0, sp, {off}, NORM);",
-                    f"      vlds(vs1, sp, {off + 64}, NORM);",
-                    "      vmul(vt0, vs0, vd0, pg32, MODE_ZEROING);",
-                    "      vmul(vt1, vs1, vd1, pg32, MODE_ZEROING);",
-                    f"      vaxpy(vt0, vk0, {scalar}, pg32);",
-                    f"      vaxpy(vt1, vk1, {scalar}, pg32);",
-                    f"      vsts(vt0, sp, {off}, NORM_B32, pg32);",
-                    f"      vsts(vt1, sp, {off + 64}, NORM_B32, pg32);",
+                    f"    vector_u32 vspu{pos}_{r};",
+                    f"    vselr(vspu{pos}_{r}, vcu{pos}, vidx{r});",
+                    f"    vector_f32 vsp{pos}_{r} = *(vector_f32*)(&vspu{pos}_{r});",
+                    f"    vmula(vs0, vsp{pos}_{r}, vn{pos}0, pg32, MODE_ZEROING);",
+                    f"    vmula(vs1, vsp{pos}_{r}, vn{pos}1, pg32, MODE_ZEROING);",
                 ]
             )
-        lines.append("    }")
+        lines.extend(
+            [
+                f"    vsts(vs0, sp, {off}, NORM_B32, pg32);",
+                f"    vsts(vs1, sp, {off + 64}, NORM_B32, pg32);",
+            ]
+        )
     lines.extend(
         [
             "  }",
             "}",
         ]
     )
+    return "\n".join(lines)
+
+
+def _make_push_source(window_size: int) -> str:
+    """Push the pending fold's decays through the probe GEMM.
+
+    The folded state is S * D + sum_p c[p] outer n[p] with D = prod_q d[q] and
+    n[p] = key[p] * prod_{q>p} d[q], so for every probe row P[i]:
+
+        P[i] . S_folded = (P[i] * D) . S + sum_p (P[i] . n[p]) c[p]
+
+    The Cube therefore GEMMs the unfolded checkpoint with the scaled probes
+    and never waits for the fold; the Vector adds the rank-len correction to
+    Y when it arrives (kda_apply_correction). This function computes D and
+    n in place, stores t1[p][i] = P[i] . n[p], and scales P by D.
+    """
+    # Only the 2 * window_size live probe rows take part; the GEMM pads the
+    # tile out to PROBE_ROWS with zeros that must stay zero.
+    probe_rows = 2 * window_size
+    lines = [
+        "{",
+        "  __ubuf__ float* Pp = (__ubuf__ float*)P_ub.data();",
+        "  __ubuf__ float* dp = (__ubuf__ float*)decay_fold.data();",
+        "  __ubuf__ float* np = (__ubuf__ float*)key_fold.data();",
+        "  __ubuf__ float* Dp = (__ubuf__ float*)push_D.data();",
+        "  __ubuf__ float* sp = (__ubuf__ float*)push_scratch.data();",
+        "  __ubuf__ float* tp = (__ubuf__ float*)t1.data();",
+        "  __ubuf__ int32_t* mp = (__ubuf__ int32_t*)push_meta.data();",
+        "  int fold_len = mp[0];",
+        "__VEC_SCOPE__ {",
+        "  auto pg32 = pset_b32(PAT_ALL);",
+        "  pto::RegTensor<float> vd0, vd1, vn0, vn1, vr0, vr1;",
+        "  vdup(vr0, 1.0f, pg32, MODE_ZEROING);",
+        "  vdup(vr1, 1.0f, pg32, MODE_ZEROING);",
+    ]
+    # n[p] <- n[p] * prod_{q>p} d[q]; the running product ends at D.
+    for pos in reversed(range(window_size)):
+        off = pos * HEAD_DIM
+        lines.extend(
+            [
+                f"  if (fold_len > {pos}) {{",
+                f"    vlds(vd0, dp, {off}, NORM);",
+                f"    vlds(vd1, dp, {off + 64}, NORM);",
+                f"    vlds(vn0, np, {off}, NORM);",
+                f"    vlds(vn1, np, {off + 64}, NORM);",
+                "    vmul(vn0, vn0, vr0, pg32, MODE_ZEROING);",
+                "    vmul(vn1, vn1, vr1, pg32, MODE_ZEROING);",
+                f"    vsts(vn0, np, {off}, NORM_B32, pg32);",
+                f"    vsts(vn1, np, {off + 64}, NORM_B32, pg32);",
+                "    vmul(vr0, vr0, vd0, pg32, MODE_ZEROING);",
+                "    vmul(vr1, vr1, vd1, pg32, MODE_ZEROING);",
+                "  }",
+            ]
+        )
+    lines.extend(
+        [
+            "  vsts(vr0, Dp, 0, NORM_B32, pg32);",
+            "  vsts(vr1, Dp, 64, NORM_B32, pg32);",
+            "}",
+            "__VEC_SCOPE__ {",
+            "  auto pg32 = pset_b32(PAT_ALL);",
+            "  uint32_t one = 1;",
+            "  auto pg1 = pto::CreatePredicate<float>(one);",
+            "  pto::RegTensor<float> vn0, vn1, vp0, vp1, vt0, vt1, vs0, vs1;",
+        ]
+    )
+    for pos in range(window_size):
+        off = pos * HEAD_DIM
+        lines.extend([f"  if (fold_len > {pos}) {{", f"    vlds(vn0, np, {off}, NORM);", f"    vlds(vn1, np, {off + 64}, NORM);"])
+        for r in range(probe_rows):
+            prow = r * HEAD_DIM
+            lines.extend(
+                [
+                    f"    vlds(vp0, Pp, {prow}, NORM);",
+                    f"    vlds(vp1, Pp, {prow + 64}, NORM);",
+                    "    vmul(vt0, vp0, vn0, pg32, MODE_ZEROING);",
+                    "    vmul(vt1, vp1, vn1, pg32, MODE_ZEROING);",
+                    "    vcadd(vs0, vt0, pg32, MODE_ZEROING);",
+                    "    vcadd(vs1, vt1, pg32, MODE_ZEROING);",
+                    f"    vsts(vs0, sp, {pos * 2 * probe_rows + r}, ONEPT_B32, pg1);",
+                    f"    vsts(vs1, sp, {pos * 2 * probe_rows + probe_rows + r}, ONEPT_B32, pg1);",
+                ]
+            )
+        lines.append("  }")
+    lines.extend(
+        [
+            "}",
+            # The Scalar sums the two half reductions; it must see the V stores.
+            # Only the V->S pair is synced: a PIPE_ALL barrier here would also
+            # drain the MTE2/MTE3 round trips the fold keeps in flight. Raw
+            # event 7 is outside the TIR V_S set {0, 3, 4}, so the codegen's
+            # per-pair remap cannot alias it.
+            "  asc_sync_notify(pipe_t::PIPE_V, pipe_t::PIPE_S, static_cast<event_t>(7));",
+            "  asc_sync_wait(pipe_t::PIPE_V, pipe_t::PIPE_S, static_cast<event_t>(7));",
+            f"  float s_s[{window_size * probe_rows}];",
+            "#pragma unroll",
+            f"  for (int p = 0; p < {window_size}; ++p) {{",
+            f"    if (fold_len > p) {{ for (int r = 0; r < {probe_rows}; ++r) {{"
+            f" s_s[p * {probe_rows} + r] = sp[p * {2 * probe_rows} + r] + sp[p * {2 * probe_rows} + {probe_rows} + r]; }} }}",
+            "  }",
+            "#pragma unroll",
+            f"  for (int p = 0; p < {window_size}; ++p) {{",
+            f"    if (fold_len > p) {{ for (int r = 0; r < {probe_rows}; ++r) {{ tp[p * {probe_rows} + r] = s_s[p * {probe_rows} + r]; }} }}",
+            "  }",
+            "__VEC_SCOPE__ {",
+            "  auto pg32 = pset_b32(PAT_ALL);",
+            "  pto::RegTensor<float> vd0, vd1, vp0, vp1;",
+            "  vlds(vd0, Dp, 0, NORM);",
+            "  vlds(vd1, Dp, 64, NORM);",
+        ]
+    )
+    for r in range(2 * window_size):
+        prow = r * HEAD_DIM
+        lines.extend(
+            [
+                f"  vlds(vp0, Pp, {prow}, NORM);",
+                f"  vlds(vp1, Pp, {prow + 64}, NORM);",
+                "  vmul(vp0, vp0, vd0, pg32, MODE_ZEROING);",
+                "  vmul(vp1, vp1, vd1, pg32, MODE_ZEROING);",
+                f"  vsts(vp0, Pp, {prow}, NORM_B32, pg32);",
+                f"  vsts(vp1, Pp, {prow + 64}, NORM_B32, pg32);",
+            ]
+        )
+    lines.extend(["}", "}"])
+    return "\n".join(lines)
+
+
+def _make_apply_source(window_size: int) -> str:
+    """Add the pushed-through correction to one task's probe GEMM output.
+
+    Y[i] += sum_p t1[p][i] * c[p] over the 2 * window live probe rows.
+    """
+    lines = [
+        "{",
+        "  __ubuf__ float* yp = (__ubuf__ float*)Y_ub.data();",
+        "  __ubuf__ float* cp = (__ubuf__ float*)correction_fold.data();",
+        "  __ubuf__ float* tp = (__ubuf__ float*)t1.data();",
+        "  __ubuf__ int32_t* mp = (__ubuf__ int32_t*)push_meta.data();",
+        "  int fold_len = mp[0];",
+        f"  float t_s[{2 * window_size * window_size}];",
+        "#pragma unroll",
+        f"  for (int i = 0; i < {2 * window_size}; ++i) {{",
+        f"    for (int p = 0; p < {window_size}; ++p) {{ t_s[i * {window_size} + p] = tp[p * {2 * window_size} + i]; }}",
+        "  }",
+    ]
+    for h_off in (0, 64):
+        lines.extend(["  __VEC_SCOPE__ {", "    auto pg32 = pset_b32(PAT_ALL);", "    pto::RegTensor<float> vy, vc;"])
+        for r in range(2 * window_size):
+            prow = r * HEAD_DIM + h_off
+            lines.append(f"    vlds(vy, yp, {prow}, NORM);")
+            for pos in range(window_size):
+                lines.extend(
+                    [
+                        f"    if (fold_len > {pos}) {{",
+                        f"      vlds(vc, cp, {pos * HEAD_DIM + h_off}, NORM);",
+                        f"      vaxpy(vy, vc, t_s[{r * window_size + pos}], pg32);",
+                        "    }",
+                    ]
+                )
+            lines.append(f"    vsts(vy, yp, {prow}, NORM_B32, pg32);")
+        lines.append("  }")
+    lines.append("}")
     return "\n".join(lines)
 
 
@@ -909,7 +1116,6 @@ def _make_kda_verify_kernel(
     record_capacity: int = 0,
 ):
     import tilelang.ascend.language as T
-    from tilelang.layout import make_ascend_compact_nz_layout
 
     @T.macro
     def _cast(dst, src, count):
@@ -945,18 +1151,85 @@ def _make_kda_verify_kernel(
                 dst_flat[i] = 1 / (1 + T.exp(-src_flat[i]))
 
     @T.macro
-    def _prefetch_state(src, indices, replay_rows, replay_lens, tid, tile, heads, row_stride, null_id, fused):
+    def _prefetch_state(src, indices, tid, tile, heads, row_stride, null_id):
         page = indices[tid // heads]
-        ok = page > null_id
-        if fused:
-            # Fused mode: the Vector streams a checkpoint only when the task has
-            # a pending fold. The Cube loads every other tile itself, two pairs
-            # ahead, exactly like the stock path.
-            request = tid // heads
-            ok = (page > null_id) & ((replay_rows[request] < 0) | (replay_lens[request] <= 0))
-        if ok:
+        # Every task's checkpoint is GEMMed as is: the pending fold is pushed
+        # through the probes (see _make_push_source), so the Cube never waits
+        # for the Vector's fold and prefetches two pairs ahead like the stock path.
+        if page > null_id:
             row = page * row_stride + tid % heads * HEAD_DIM
             T.copy(src[row : row + HEAD_DIM, 0:HEAD_DIM], tile)
+
+    @T.macro
+    def _fold_load(src, state_row, first, second, first_flag, second_flag):
+        # Both windows of a task are loaded as soon as its Cube token arrives,
+        # long before the V pipe folds them. Each buffer owns an MTE3->MTE2
+        # flag: a load waits for the writeback that last used the buffer, and
+        # the writeback releases it. The waits ride the MTE2 pipe, so they
+        # never block the Scalar or the V pipe.
+        T.ascend_wait_flag("MTE3_MTE2", first_flag)
+        T.copy(src[state_row : state_row + FOLD_ROWS, 0:HEAD_DIM], first)
+        T.ascend_set_flag("MTE2_V", 6)
+        T.ascend_wait_flag("MTE3_MTE2", second_flag)
+        T.copy(src[state_row + FOLD_ROWS : state_row + 2 * FOLD_ROWS, 0:HEAD_DIM], second)
+        T.ascend_set_flag("MTE2_V", 6)
+
+    @T.macro
+    def _fold_run(src, state_row, buf, buf_flag, row_base, fold_len, corr, meta, push_d, keys, zero):
+        T.ascend_wait_flag("MTE2_V", 6)
+        meta[0] = fold_len
+        meta[1] = row_base
+        T.evaluate(
+            T.call_extern(
+                "handle",
+                "kda_fold",
+                T.access_ptr(buf, "rw"),
+                T.access_ptr(push_d, "rw"),
+                T.access_ptr(keys, "rw"),
+                T.access_ptr(corr, "rw"),
+                T.access_ptr(meta, "rw"),
+                T.access_ptr(zero, "r"),
+            )
+        )
+        T.ascend_set_flag("V_MTE3", 8)
+        T.ascend_wait_flag("V_MTE3", 8)
+        T.copy(
+            buf,
+            src[state_row + row_base : state_row + row_base + FOLD_ROWS, 0:HEAD_DIM],
+        )
+        T.ascend_set_flag("MTE3_MTE2", buf_flag)
+
+    @T.macro
+    def _fold_pair(src, state_row, first, second, first_flag, second_flag, corr, meta, push_d, keys, zero, fold_len):
+        _fold_run(src, state_row, first, first_flag, 0, fold_len, corr, meta, push_d, keys, zero)
+        _fold_run(src, state_row, second, second_flag, FOLD_ROWS, fold_len, corr, meta, push_d, keys, zero)
+
+    @T.macro
+    def _push_task(probe, decay, keys, corr_gm, corr_ub, record, head, decay_fold, key_fold, decay_f32, key_f32, push_d, scratch, t1, meta, fold_len):
+        T.copy(decay[record, head, 0:window_size, 0:HEAD_DIM], decay_fold)
+        T.copy(keys[record, head, 0:window_size, 0:HEAD_DIM], key_fold)
+        T.copy(corr_gm[record, head, 0:window_size, 0:HEAD_DIM], corr_ub)
+        # The Scalar reads the correction and the V pipe casts both records.
+        T.ascend_set_flag("MTE2_V", 5)
+        T.ascend_set_flag("MTE2_S", 5)
+        T.ascend_wait_flag("MTE2_V", 5)
+        T.ascend_wait_flag("MTE2_S", 5)
+        _cast(decay_f32, decay_fold, window_size * HEAD_DIM)
+        _cast(key_f32, key_fold, window_size * HEAD_DIM)
+        meta[0] = fold_len
+        T.evaluate(
+            T.call_extern(
+                "handle",
+                "kda_push_prepare",
+                T.access_ptr(probe, "rw"),
+                T.access_ptr(decay_f32, "rw"),
+                T.access_ptr(key_f32, "rw"),
+                T.access_ptr(push_d, "rw"),
+                T.access_ptr(scratch, "rw"),
+                T.access_ptr(t1, "rw"),
+                T.access_ptr(meta, "rw"),
+            )
+        )
 
     # Compile-time pair ranges make the Cube and both AIV credit counts agree.
     assert window_size in (4, 8) and (batch_size > 0) and (num_heads > 0) and (state_row_stride >= num_heads * HEAD_DIM)
@@ -980,6 +1253,8 @@ def _make_kda_verify_kernel(
     GRAM_SOURCE = _make_gram_source(window_size)
     SOLVE_SOURCE = _make_correction_solve_source(window_size)
     FOLD_SOURCE = _make_fold_source(window_size)
+    PUSH_SOURCE = _make_push_source(window_size)
+    APPLY_SOURCE = _make_apply_source(window_size)
     source = ""
     gate_token_stride = gate_token_stride or num_heads * HEAD_DIM
     source = source + _source_function(
@@ -1033,10 +1308,34 @@ def _make_kda_verify_kernel(
         FOLD_SOURCE,
         [
             ("state_fold", "float"),
-            ("decay_fold_f32", "float"),
-            ("key_fold_f32", "float"),
+            ("push_D", "float"),
+            ("key_fold", "float"),
             ("correction_fold", "float"),
             ("fold_meta", "int32_t"),
+            ("fold_zero", "float"),
+        ],
+    )
+    source = source + _source_function(
+        "kda_push_prepare",
+        PUSH_SOURCE,
+        [
+            ("P_ub", "float"),
+            ("decay_fold", "float"),
+            ("key_fold", "float"),
+            ("push_D", "float"),
+            ("push_scratch", "float"),
+            ("t1", "float"),
+            ("push_meta", "int32_t"),
+        ],
+    )
+    source = source + _source_function(
+        "kda_apply_correction",
+        APPLY_SOURCE,
+        [
+            ("Y_ub", "float"),
+            ("correction_fold", "float"),
+            ("t1", "float"),
+            ("push_meta", "int32_t"),
         ],
     )
     total_tokens = T.dynamic("total_tokens")
@@ -1123,24 +1422,34 @@ def _make_kda_verify_kernel(
             if use_replay:
                 replay_rows_ub = T.alloc_shared((batch_size,), "int32")
                 replay_lens_ub = T.alloc_shared((batch_size,), "int32")
-                # Fold streams the checkpoint in eight-row windows so the
-                # folded state never needs a full 64KB UB tile. Each window
-                # goes straight to the Cube's L1 (UB->L1) and then to GM, so
-                # the window is the only fold state that stays resident.
-                state_fold = T.alloc_shared((FOLD_ROWS, HEAD_DIM), "float32")
-                # UB->L1 copies through a dense ND source are lowered to a Vector
-                # scatter plus an MTE3 copy with no fence between them, so MTE3 can
-                # read the staging buffer early. Stage through our own compact-NZ
-                # buffer instead: the scatter becomes an explicit T.copy we can
-                # fence, and the L1 copy lowers to a single MTE3 post-copy.
-                nz_fold = T.alloc_shared((FOLD_ROWS + 1, HEAD_DIM), "float32")
-                T.annotate_layout({nz_fold: make_ascend_compact_nz_layout(nz_fold)})
-                correction_fold = T.alloc_shared((window_size, HEAD_DIM), "float32")
+                # A task's whole checkpoint is loaded into two FOLD_ROWS
+                # windows before the V pipe folds it; two task slots (four
+                # buffers) rotate so a load only waits on the writeback of
+                # the task two iterations back. The folded rows go straight back to GM
+                # (the Cube GEMMs the unfolded checkpoint with decay-scaled
+                # probes instead).
+                state_fold_0 = T.alloc_shared((FOLD_ROWS, HEAD_DIM), "float32")
+                state_fold_1 = T.alloc_shared((FOLD_ROWS, HEAD_DIM), "float32")
+                state_fold_2 = T.alloc_shared((FOLD_ROWS, HEAD_DIM), "float32")
+                state_fold_3 = T.alloc_shared((FOLD_ROWS, HEAD_DIM), "float32")
+                # The pending record lives per slot: the solve of pair p-1
+                # applies its correction while pair p loads its own record.
+                correction_fold_0 = T.alloc_shared((window_size, HEAD_DIM), "float32")
+                correction_fold_1 = T.alloc_shared((window_size, HEAD_DIM), "float32")
                 decay_fold = T.alloc_shared((window_size, HEAD_DIM), "bfloat16")
                 normalized_key_fold = T.alloc_shared((window_size, HEAD_DIM), "bfloat16")
                 decay_fold_f32 = T.alloc_shared((window_size, HEAD_DIM), "float32")
                 key_fold_f32 = T.alloc_shared((window_size, HEAD_DIM), "float32")
+                push_D = T.alloc_shared((HEAD_DIM,), "float32")
+                push_rows = 2 * window_size
+                push_scratch = T.alloc_shared((window_size * 2 * push_rows,), "float32")
+                t1_0 = T.alloc_shared((window_size * push_rows,), "float32")
+                t1_1 = T.alloc_shared((window_size * push_rows,), "float32")
                 fold_meta = T.alloc_shared((4,), "int32")
+                push_meta_0 = T.alloc_shared((4,), "int32")
+                push_meta_1 = T.alloc_shared((4,), "int32")
+                # Zero key rows for the positions a short fold does not use.
+                fold_zero = T.alloc_shared((HEAD_DIM,), "float32")
             s_args = T.alloc_shared((16,), "float32")
             s_meta = T.alloc_shared((16,), "int32")
             my_pairs = base_pairs if rem_pairs == 0 else base_pairs + T.if_then_else(cube_id < rem_pairs, 1, 0)
@@ -1155,27 +1464,34 @@ def _make_kda_verify_kernel(
                 T.ascend_set_flag("FIX_M", 1)
                 pt0_0 = 2 * pair_start
                 _prefetch_state(
-                    checkpoint_ptr, state_indices_ptr, replay_rows_ptr, replay_lens_ptr,
-                    pt0_0, S_l1_0, num_heads, state_row_stride, null_block_id, use_replay,
+                    checkpoint_ptr, state_indices_ptr,
+                    pt0_0, S_l1_0, num_heads, state_row_stride, null_block_id,
                 )
                 pt1_0 = pt0_0 + 1
                 if even_tasks or pt1_0 < total_tasks:
                     _prefetch_state(
-                        checkpoint_ptr, state_indices_ptr, replay_rows_ptr, replay_lens_ptr,
-                        pt1_0, S_l1_1, num_heads, state_row_stride, null_block_id, use_replay,
+                        checkpoint_ptr, state_indices_ptr,
+                        pt1_0, S_l1_1, num_heads, state_row_stride, null_block_id,
                     )
+                if use_replay:
+                    # The Vector's fold writes pair `pair_start` back to GM
+                    # only after this token: its MTE3 waits for the MTE2 pipe,
+                    # so the token rides that pipe and means "both tiles landed".
+                    T.ascend_cross_core_set_flag(2, "PIPE_MTE2", 6)
                 if my_pairs > 1:
                     pt0_1 = 2 * (pair_start + 1)
                     _prefetch_state(
-                        checkpoint_ptr, state_indices_ptr, replay_rows_ptr, replay_lens_ptr,
-                        pt0_1, S_l1_2, num_heads, state_row_stride, null_block_id, use_replay,
+                        checkpoint_ptr, state_indices_ptr,
+                        pt0_1, S_l1_2, num_heads, state_row_stride, null_block_id,
                     )
                     pt1_1 = pt0_1 + 1
                     if even_tasks or pt1_1 < total_tasks:
                         _prefetch_state(
-                            checkpoint_ptr, state_indices_ptr, replay_rows_ptr, replay_lens_ptr,
-                            pt1_1, S_l1_3, num_heads, state_row_stride, null_block_id, use_replay,
+                            checkpoint_ptr, state_indices_ptr,
+                            pt1_1, S_l1_3, num_heads, state_row_stride, null_block_id,
                         )
+                    if use_replay:
+                        T.ascend_cross_core_set_flag(2, "PIPE_MTE2", 6)
                 for p in T.serial(my_pairs):
                     buffer_slot = p % 2
                     tid0 = 2 * (pair_start + p)
@@ -1195,15 +1511,6 @@ def _make_kda_verify_kernel(
                         T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 0)
                     else:
                         T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 1)
-                    if use_replay:
-                        # Fused mode: this pair's checkpoint tile in L1 comes
-                        # from the Vector's fold path, not from the Cube's own
-                        # GM prefetch (removed below). Wait for the fold token
-                        # of the pair this GEMM is about to consume.
-                        if buffer_slot == 0:
-                            T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 4)
-                        else:
-                            T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 5)
                     if valid0:
                         T.copy(probe_workspace_ptr[cube_id * 2, buffer_slot, 0:PROBE_ROWS, 0:HEAD_DIM], P_l1_0)
                         T.ascend_set_flag("MTE2_MTE1", 0)
@@ -1220,19 +1527,18 @@ def _make_kda_verify_kernel(
                         T.ascend_set_flag("MTE1_MTE2", 0)
                         T.ascend_set_flag("M_FIX", 0)
                         T.ascend_wait_flag("MTE1_MTE2", 0)
-                    # Fused mode: the fold path owns the L1 tiles of tasks with a
-                    # pending record; only the idle ones are prefetched from GM.
+                    # The tile this GEMM just released is refilled for pair p+2.
                     if p + 2 < my_pairs:
                         ntid0 = tid0 + 4
                         if buffer_slot == 0:
                             _prefetch_state(
-                                checkpoint_ptr, state_indices_ptr, replay_rows_ptr, replay_lens_ptr,
-                                ntid0, S_l1_0, num_heads, state_row_stride, null_block_id, use_replay,
+                                checkpoint_ptr, state_indices_ptr,
+                                ntid0, S_l1_0, num_heads, state_row_stride, null_block_id,
                             )
                         else:
                             _prefetch_state(
-                                checkpoint_ptr, state_indices_ptr, replay_rows_ptr, replay_lens_ptr,
-                                ntid0, S_l1_2, num_heads, state_row_stride, null_block_id, use_replay,
+                                checkpoint_ptr, state_indices_ptr,
+                                ntid0, S_l1_2, num_heads, state_row_stride, null_block_id,
                             )
                     if valid0:
                         T.ascend_wait_flag("M_FIX", 0)
@@ -1253,14 +1559,18 @@ def _make_kda_verify_kernel(
                         if even_tasks or ntid1 < total_tasks:
                             if buffer_slot == 0:
                                 _prefetch_state(
-                                    checkpoint_ptr, state_indices_ptr, replay_rows_ptr, replay_lens_ptr,
-                                    ntid1, S_l1_1, num_heads, state_row_stride, null_block_id, use_replay,
+                                    checkpoint_ptr, state_indices_ptr,
+                                    ntid1, S_l1_1, num_heads, state_row_stride, null_block_id,
                                 )
                             else:
                                 _prefetch_state(
-                                    checkpoint_ptr, state_indices_ptr, replay_rows_ptr, replay_lens_ptr,
-                                    ntid1, S_l1_3, num_heads, state_row_stride, null_block_id, use_replay,
+                                    checkpoint_ptr, state_indices_ptr,
+                                    ntid1, S_l1_3, num_heads, state_row_stride, null_block_id,
                                 )
+                        # One token per pair, whether or not its second task
+                        # exists: each AIV consumes one per iteration.
+                        if use_replay:
+                            T.ascend_cross_core_set_flag(2, "PIPE_MTE2", 6)
                     if valid1:
                         T.ascend_wait_flag("M_FIX", 1)
                         T.copy(Y_l0_1, projection_workspace_ptr[cube_id * 2 + 1, buffer_slot, 0:PROBE_ROWS, 0:HEAD_DIM])
@@ -1374,124 +1684,38 @@ def _make_kda_verify_kernel(
                     T.ascend_set_flag("MTE2_S", 7)
                     T.ascend_wait_flag("MTE2_V", 7)
                     T.ascend_wait_flag("MTE2_S", 7)
+                    # One MTE3->MTE2 flag per checkpoint stream buffer; all
+                    # are primed once so the first task's loads never wait for
+                    # a writeback that did not happen.
+                    T.ascend_set_flag("MTE3_MTE2", 0)
+                    T.ascend_set_flag("MTE3_MTE2", 1)
+                    T.ascend_set_flag("MTE3_MTE2", 2)
+                    T.ascend_set_flag("MTE3_MTE2", 3)
+                    _fill(fold_zero, T.float32(0.0))
                 # Ids 2/3 belong to the Cube-to-Vector projection barrier; the
-                # fold handshake takes 4/5 so a Vector Y wait can never consume
-                # a fold token and read a projection the GEMM has not written.
+                # Cube->Vector checkpoint tokens take 6.
                 for step in T.serial(my_pairs + 1):
                     if step < my_pairs:
                         cur_slot = step % 2
                         cur_tid = 2 * (pair_start + step) + vector_id
                         cur_in_bounds = True if even_tasks else cur_tid < total_tasks
+                        if use_replay:
+                            # One Cube token per pair: the Cube's GM read of
+                            # this pair's checkpoint has landed, so the fold's
+                            # writeback below can never overwrite it. Consumed
+                            # whether or not this task folds, so the counts
+                            # stay matched for null pages and tail pairs.
+                            T.ascend_cross_core_wait_flag(2, "PIPE_MTE3", 6)
                         if cur_in_bounds:
                             current_request = cur_tid // num_heads
                             current_head = cur_tid % num_heads
                             current_page = state_indices_ptr[current_request]
                             current_start = query_start_ptr[current_request]
                             current_length = query_start_ptr[current_request + 1] - current_start
-                            # The fold for pair `step` reuses the L1 slot of pair
-                            # `step - 2`. Iteration `step - 1` already waited for that
-                            # pair's projection, so the Cube has finished reading it.
                             if use_replay:
                                 fold_record = replay_rows_ub[current_request]
-                                fold_len = replay_lens_ub[current_request]
-                                if current_page > null_block_id:
-                                    fold_state_row = current_page * state_row_stride + current_head * HEAD_DIM
-                                    has_replay = (fold_record >= 0) & (fold_len > 0)
-                                    # A task without a pending fold streams nothing: the
-                                    # Cube prefetches its checkpoint into L1 itself (see
-                                    # _prefetch_state), so a zero-token step pays no fold
-                                    # traffic at all.
-                                    if has_replay:
-                                        T.copy(
-                                            decay_ptr[fold_record, current_head, 0:window_size, 0:HEAD_DIM],
-                                            decay_fold,
-                                        )
-                                        T.copy(
-                                            normalized_key_ptr[fold_record, current_head, 0:window_size, 0:HEAD_DIM],
-                                            normalized_key_fold,
-                                        )
-                                        T.copy(
-                                            correction_ptr[fold_record, current_head, 0:window_size, 0:HEAD_DIM],
-                                            correction_fold,
-                                        )
-                                        T.ascend_set_flag("MTE2_V", 5)
-                                        T.ascend_set_flag("MTE2_S", 5)
-                                        T.ascend_wait_flag("MTE2_V", 5)
-                                        T.ascend_wait_flag("MTE2_S", 5)
-                                        _cast(decay_fold_f32, decay_fold, window_size * HEAD_DIM)
-                                        _cast(key_fold_f32, normalized_key_fold, window_size * HEAD_DIM)
-                                    for v_base in T.serial(HEAD_DIM // FOLD_ROWS):
-                                        if has_replay:
-                                            T.copy(
-                                                checkpoint_ptr[
-                                                    fold_state_row + v_base * FOLD_ROWS : fold_state_row
-                                                    + (v_base + 1) * FOLD_ROWS,
-                                                    0:HEAD_DIM,
-                                                ],
-                                                state_fold,
-                                            )
-                                            T.ascend_set_flag("MTE2_V", 6)
-                                            T.ascend_wait_flag("MTE2_V", 6)
-                                            # Rows fold as 64-lane fp32 vectors; see _make_fold_source.
-                                            fold_meta[0] = fold_len
-                                            fold_meta[1] = v_base * FOLD_ROWS
-                                            T.evaluate(
-                                                T.call_extern(
-                                                    "handle",
-                                                    "kda_fold",
-                                                    T.access_ptr(state_fold, "rw"),
-                                                    T.access_ptr(decay_fold_f32, "rw"),
-                                                    T.access_ptr(key_fold_f32, "rw"),
-                                                    T.access_ptr(correction_fold, "rw"),
-                                                    T.access_ptr(fold_meta, "rw"),
-                                                )
-                                            )
-                                            T.copy(state_fold, nz_fold[0:FOLD_ROWS, :])
-                                            T.ascend_set_flag("V_MTE3", 8)
-                                            T.ascend_wait_flag("V_MTE3", 8)
-                                            if vector_id == 0:
-                                                if cur_slot == 0:
-                                                    T.copy(
-                                                        nz_fold[0:FOLD_ROWS, :],
-                                                        S_l1_0[v_base * FOLD_ROWS : (v_base + 1) * FOLD_ROWS, :],
-                                                    )
-                                                else:
-                                                    T.copy(
-                                                        nz_fold[0:FOLD_ROWS, :],
-                                                        S_l1_2[v_base * FOLD_ROWS : (v_base + 1) * FOLD_ROWS, :],
-                                                    )
-                                            else:
-                                                if cur_slot == 0:
-                                                    T.copy(
-                                                        nz_fold[0:FOLD_ROWS, :],
-                                                        S_l1_1[v_base * FOLD_ROWS : (v_base + 1) * FOLD_ROWS, :],
-                                                    )
-                                                else:
-                                                    T.copy(
-                                                        nz_fold[0:FOLD_ROWS, :],
-                                                        S_l1_3[v_base * FOLD_ROWS : (v_base + 1) * FOLD_ROWS, :],
-                                                    )
-                                            T.copy(
-                                                state_fold,
-                                                checkpoint_ptr[
-                                                    fold_state_row + v_base * FOLD_ROWS : fold_state_row
-                                                    + (v_base + 1) * FOLD_ROWS,
-                                                    0:HEAD_DIM,
-                                                ],
-                                            )
-                                            # Both MTE3 copies above read state_fold from UB. The
-                                            # next window's MTE2 load reuses that buffer, so MTE2
-                                            # must wait for MTE3 here; a V-side wait would not stop
-                                            # the Scalar from issuing the load early.
-                                            T.ascend_set_flag("MTE3_MTE2", 8)
-                                            T.ascend_wait_flag("MTE3_MTE2", 8)
-                                if cur_slot == 0:
-                                    # The flag must ride the MTE3 pipe: wait_flag(MTE3_V)
-                                    # only stalls the V pipe, so a PIPE_MTE2 arrive would
-                                    # outrun the UB->L1 copy it is supposed to cover.
-                                    T.ascend_cross_core_set_flag(2, "PIPE_MTE3", 4)
-                                else:
-                                    T.ascend_cross_core_set_flag(2, "PIPE_MTE3", 5)
+                                fold_len = T.min(replay_lens_ub[current_request], window_size)
+                                has_replay = (fold_record >= 0) & (fold_len > 0) & (current_page > null_block_id)
                             if current_page > null_block_id:
                                 s_args[0] = a_exp_all_ub[current_head]
                                 if cur_slot == 0:
@@ -1720,6 +1944,25 @@ def _make_kda_verify_kernel(
                                         )
                                     )
                                     T.ascend_set_flag("V_MTE2", 2)
+                                if use_replay:
+                                    if has_replay:
+                                        # Scale the probes by the pending fold's total
+                                        # decay and record its low-rank correction term,
+                                        # so the Cube can GEMM the unfolded checkpoint.
+                                        if cur_slot == 0:
+                                            _push_task(
+                                                P_ub,
+                                                decay_ptr, normalized_key_ptr, correction_ptr, correction_fold_0,
+                                                fold_record, current_head, decay_fold, normalized_key_fold,
+                                                decay_fold_f32, key_fold_f32, push_D, push_scratch, t1_0, push_meta_0, fold_len,
+                                            )
+                                        else:
+                                            _push_task(
+                                                P_ub,
+                                                decay_ptr, normalized_key_ptr, correction_ptr, correction_fold_1,
+                                                fold_record, current_head, decay_fold, normalized_key_fold,
+                                                decay_fold_f32, key_fold_f32, push_D, push_scratch, t1_1, push_meta_1, fold_len,
+                                            )
                                 T.ascend_set_flag("V_MTE3", 1)
                                 T.ascend_wait_flag("V_MTE3", 1)
                                 T.copy(
@@ -1809,12 +2052,8 @@ def _make_kda_verify_kernel(
                                             )
                         elif cur_slot == 0:
                             T.ascend_cross_core_set_flag(2, "PIPE_MTE3", 0)
-                            if use_replay:
-                                T.ascend_cross_core_set_flag(2, "PIPE_MTE3", 4)
                         else:
                             T.ascend_cross_core_set_flag(2, "PIPE_MTE3", 1)
-                            if use_replay:
-                                T.ascend_cross_core_set_flag(2, "PIPE_MTE3", 5)
                     if step == 0:
                         if s_meta[2] == T.int32(1):
                             T.ascend_wait_flag("MTE2_V", 4)
@@ -1852,6 +2091,36 @@ def _make_kda_verify_kernel(
                                     T.ascend_wait_flag("V_S", 3)
                                 else:
                                     T.ascend_wait_flag("V_S", 4)
+                                if use_replay:
+                                    # The Cube GEMMed the unfolded checkpoint with
+                                    # decay-scaled probes; add the pushed-through
+                                    # rank-len term before the solve. t1 was written
+                                    # by the Scalar in the previous iteration, so
+                                    # the Scalar reads below are already ordered.
+                                    prev_len = T.min(replay_lens_ub[previous_request], window_size)
+                                    if (replay_rows_ub[previous_request] >= 0) & (prev_len > 0):
+                                        if prev_slot == 0:
+                                            T.evaluate(
+                                                T.call_extern(
+                                                    "handle",
+                                                    "kda_apply_correction",
+                                                    T.access_ptr(Y_ub, "rw"),
+                                                    T.access_ptr(correction_fold_0, "rw"),
+                                                    T.access_ptr(t1_0, "rw"),
+                                                    T.access_ptr(push_meta_0, "rw"),
+                                                )
+                                            )
+                                        else:
+                                            T.evaluate(
+                                                T.call_extern(
+                                                    "handle",
+                                                    "kda_apply_correction",
+                                                    T.access_ptr(Y_ub, "rw"),
+                                                    T.access_ptr(correction_fold_1, "rw"),
+                                                    T.access_ptr(t1_1, "rw"),
+                                                    T.access_ptr(push_meta_1, "rw"),
+                                                )
+                                            )
                                 if s_meta[0] != previous_request:
                                     T.ascend_set_flag("V_MTE2", 4)
                                     T.ascend_wait_flag("V_MTE2", 4)
@@ -1981,6 +2250,36 @@ def _make_kda_verify_kernel(
                                         )
                                     )
                                     T.ascend_set_flag("V_S", 4)
+                            if use_replay:
+                                # Recompute the task's fold parameters here:
+                                # values assigned inside an earlier `if` region
+                                # are immutable outside it.
+                                fold_request_g = cur_tid_g // num_heads
+                                fold_head_g = cur_tid_g % num_heads
+                                fold_page_g = state_indices_ptr[fold_request_g]
+                                fold_len_g = T.min(replay_lens_ub[fold_request_g], window_size)
+                                has_replay_g = (
+                                    (replay_rows_ub[fold_request_g] >= 0) & (fold_len_g > 0) & (fold_page_g > null_block_id)
+                                )
+                                if has_replay_g:
+                                    # Load both windows now and fold them; each
+                                    # writeback hands its buffer back to MTE2.
+                                    # Issuing the loads before _push_task hangs
+                                    # the kernel on 950DT, so they stay here.
+                                    fold_state_row_g = fold_page_g * state_row_stride + fold_head_g * HEAD_DIM
+                                    fold_case = step % 2
+                                    if fold_case == 0:
+                                        _fold_load(checkpoint_ptr, fold_state_row_g, state_fold_0, state_fold_1, 0, 1)
+                                        if cur_slot_g == 0:
+                                            _fold_pair(checkpoint_ptr, fold_state_row_g, state_fold_0, state_fold_1, 0, 1, correction_fold_0, fold_meta, push_D, key_fold_f32, fold_zero, fold_len_g)
+                                        else:
+                                            _fold_pair(checkpoint_ptr, fold_state_row_g, state_fold_0, state_fold_1, 0, 1, correction_fold_1, fold_meta, push_D, key_fold_f32, fold_zero, fold_len_g)
+                                    elif fold_case == 1:
+                                        _fold_load(checkpoint_ptr, fold_state_row_g, state_fold_2, state_fold_3, 2, 3)
+                                        if cur_slot_g == 0:
+                                            _fold_pair(checkpoint_ptr, fold_state_row_g, state_fold_2, state_fold_3, 2, 3, correction_fold_0, fold_meta, push_D, key_fold_f32, fold_zero, fold_len_g)
+                                        else:
+                                            _fold_pair(checkpoint_ptr, fold_state_row_g, state_fold_2, state_fold_3, 2, 3, correction_fold_1, fold_meta, push_D, key_fold_f32, fold_zero, fold_len_g)
                 T.ascend_wait_flag("V_MTE2", 0)
                 T.ascend_wait_flag("V_MTE2", 2)
                 T.ascend_wait_flag("V_MTE2", 1)
