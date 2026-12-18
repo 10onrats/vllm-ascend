@@ -93,7 +93,10 @@ def _make_commit_jit() -> Any:
                         and dst > 0
                         and dst < pages
                     ):
-                        slot = task % DMA_SLOTS
+                        # Flags pair within one physical AIV, so each block
+                        # drives its own slot; a task-indexed slot would make
+                        # two blocks wait on each other's notify and deadlock.
+                        slot = block % DMA_SLOTS
                         state_row = src * row_stride + head * HEAD_DIM
                         T.ascend_wait_flag("MTE3_MTE2", slot)
                         T.copy(S[state_row : state_row + HEAD_DIM, 0:HEAD_DIM], state_ub[slot, :, :])
