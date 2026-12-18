@@ -25,6 +25,8 @@ BETA_ALIGNMENT = 16  # BF16 MTE rows start on a 32-byte UB boundary.
 HEAD_DIM = 128
 PROBE_ROWS = 16  # A Cube projection tile holds both Q and K probes for up to eight tokens.
 SIMT_THREADS = 128
+# UB->L1 ND->NZ scatter requires a 16-row multiple.
+FOLD_ROWS = 16
 
 VERIFY_SLOTS = 2
 VERIFY_SUBCORES = 2
@@ -1030,7 +1032,11 @@ def _make_kda_verify_kernel(
             if use_replay:
                 replay_rows_ub = T.alloc_shared((batch_size,), "int32")
                 replay_lens_ub = T.alloc_shared((batch_size,), "int32")
-                state_fold = T.alloc_shared((HEAD_DIM, HEAD_DIM), "float32")
+                # Fold streams the checkpoint in eight-row windows so the
+                # folded state never needs a full 64KB UB tile. Each window
+                # goes straight to the Cube's L1 (UB->L1) and then to GM, so
+                # the window is the only fold state that stays resident.
+                state_fold = T.alloc_shared((FOLD_ROWS, HEAD_DIM), "float32")
                 correction_fold = T.alloc_shared((window_size, HEAD_DIM), "float32")
                 decay_fold = T.alloc_shared((window_size, HEAD_DIM), "bfloat16")
                 normalized_key_fold = T.alloc_shared((window_size, HEAD_DIM), "bfloat16")
@@ -1046,35 +1052,30 @@ def _make_kda_verify_kernel(
                 # FIX completion releases each accumulator before the next GEMM.
                 T.ascend_set_flag("FIX_M", 0)
                 T.ascend_set_flag("FIX_M", 1)
-                if use_replay:
-                    for fold_done in T.serial(my_pairs):
-                        if fold_done % 2 == 0:
-                            T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 4)
-                        else:
-                            T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 5)
-                pt0_0 = 2 * pair_start
-                ps0_0 = state_indices_ptr[pt0_0 // num_heads]
-                if ps0_0 > null_block_id:
-                    r0_0 = ps0_0 * state_row_stride + pt0_0 % num_heads * HEAD_DIM
-                    T.copy(checkpoint_ptr[r0_0 : r0_0 + HEAD_DIM, 0:HEAD_DIM], S_l1_0)
-                pt1_0 = pt0_0 + 1
-                if even_tasks or pt1_0 < total_tasks:
-                    ps1_0 = state_indices_ptr[pt1_0 // num_heads]
-                    if ps1_0 > null_block_id:
-                        r1_0 = ps1_0 * state_row_stride + pt1_0 % num_heads * HEAD_DIM
-                        T.copy(checkpoint_ptr[r1_0 : r1_0 + HEAD_DIM, 0:HEAD_DIM], S_l1_1)
-                if my_pairs > 1:
-                    pt0_1 = 2 * (pair_start + 1)
-                    ps0_1 = state_indices_ptr[pt0_1 // num_heads]
-                    if ps0_1 > null_block_id:
-                        r0_1 = ps0_1 * state_row_stride + pt0_1 % num_heads * HEAD_DIM
-                        T.copy(checkpoint_ptr[r0_1 : r0_1 + HEAD_DIM, 0:HEAD_DIM], S_l1_2)
-                    pt1_1 = pt0_1 + 1
-                    if even_tasks or pt1_1 < total_tasks:
-                        ps1_1 = state_indices_ptr[pt1_1 // num_heads]
-                        if ps1_1 > null_block_id:
-                            r1_1 = ps1_1 * state_row_stride + pt1_1 % num_heads * HEAD_DIM
-                            T.copy(checkpoint_ptr[r1_1 : r1_1 + HEAD_DIM, 0:HEAD_DIM], S_l1_3)
+                if not use_replay:
+                    pt0_0 = 2 * pair_start
+                    ps0_0 = state_indices_ptr[pt0_0 // num_heads]
+                    if ps0_0 > null_block_id:
+                        r0_0 = ps0_0 * state_row_stride + pt0_0 % num_heads * HEAD_DIM
+                        T.copy(checkpoint_ptr[r0_0 : r0_0 + HEAD_DIM, 0:HEAD_DIM], S_l1_0)
+                    pt1_0 = pt0_0 + 1
+                    if even_tasks or pt1_0 < total_tasks:
+                        ps1_0 = state_indices_ptr[pt1_0 // num_heads]
+                        if ps1_0 > null_block_id:
+                            r1_0 = ps1_0 * state_row_stride + pt1_0 % num_heads * HEAD_DIM
+                            T.copy(checkpoint_ptr[r1_0 : r1_0 + HEAD_DIM, 0:HEAD_DIM], S_l1_1)
+                    if my_pairs > 1:
+                        pt0_1 = 2 * (pair_start + 1)
+                        ps0_1 = state_indices_ptr[pt0_1 // num_heads]
+                        if ps0_1 > null_block_id:
+                            r0_1 = ps0_1 * state_row_stride + pt0_1 % num_heads * HEAD_DIM
+                            T.copy(checkpoint_ptr[r0_1 : r0_1 + HEAD_DIM, 0:HEAD_DIM], S_l1_2)
+                        pt1_1 = pt0_1 + 1
+                        if even_tasks or pt1_1 < total_tasks:
+                            ps1_1 = state_indices_ptr[pt1_1 // num_heads]
+                            if ps1_1 > null_block_id:
+                                r1_1 = ps1_1 * state_row_stride + pt1_1 % num_heads * HEAD_DIM
+                                T.copy(checkpoint_ptr[r1_1 : r1_1 + HEAD_DIM, 0:HEAD_DIM], S_l1_3)
                 for p in T.serial(my_pairs):
                     buffer_slot = p % 2
                     tid0 = 2 * (pair_start + p)
@@ -1094,6 +1095,15 @@ def _make_kda_verify_kernel(
                         T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 0)
                     else:
                         T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 1)
+                    if use_replay:
+                        # Fused mode: this pair's checkpoint tile in L1 comes
+                        # from the Vector's fold path, not from the Cube's own
+                        # GM prefetch (removed below). Wait for the fold token
+                        # of the pair this GEMM is about to consume.
+                        if buffer_slot == 0:
+                            T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 4)
+                        else:
+                            T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 5)
                     if valid0:
                         T.copy(probe_workspace_ptr[cube_id * 2, buffer_slot, 0:PROBE_ROWS, 0:HEAD_DIM], P_l1_0)
                         T.ascend_set_flag("MTE2_MTE1", 0)
@@ -1110,7 +1120,9 @@ def _make_kda_verify_kernel(
                         T.ascend_set_flag("MTE1_MTE2", 0)
                         T.ascend_set_flag("M_FIX", 0)
                         T.ascend_wait_flag("MTE1_MTE2", 0)
-                    if p + 2 < my_pairs:
+                    # Fused mode: the fold path owns these L1 tiles; prefetching
+                    # from GM here would race with the Vector's fold writeback.
+                    if not use_replay and p + 2 < my_pairs:
                         ntid0 = tid0 + 4
                         ns0 = state_indices_ptr[ntid0 // num_heads]
                         if ns0 > null_block_id:
@@ -1133,7 +1145,7 @@ def _make_kda_verify_kernel(
                         T.ascend_set_flag("MTE1_MTE2", 1)
                         T.ascend_set_flag("M_FIX", 1)
                         T.ascend_wait_flag("MTE1_MTE2", 1)
-                    if p + 2 < my_pairs:
+                    if not use_replay and p + 2 < my_pairs:
                         ntid1 = tid1 + 4
                         if even_tasks or ntid1 < total_tasks:
                             ns1 = state_indices_ptr[ntid1 // num_heads]
@@ -1260,55 +1272,79 @@ def _make_kda_verify_kernel(
                             fold_page = state_indices_ptr[fold_request]
                             fold_record = replay_rows_ub[fold_request]
                             fold_len = replay_lens_ub[fold_request]
-                            if fold_page > null_block_id and fold_record >= 0 and fold_len > 0:
-                                T.copy(
-                                    decay_ptr[fold_record, fold_head, 0:window_size, 0:HEAD_DIM],
-                                    decay_fold,
-                                )
-                                T.copy(
-                                    normalized_key_ptr[fold_record, fold_head, 0:window_size, 0:HEAD_DIM],
-                                    normalized_key_fold,
-                                )
-                                T.copy(
-                                    correction_ptr[fold_record, fold_head, 0:window_size, 0:HEAD_DIM],
-                                    correction_fold,
-                                )
+                            if fold_page > null_block_id:
                                 fold_state_row = fold_page * state_row_stride + fold_head * HEAD_DIM
-                                T.copy(checkpoint_ptr[fold_state_row : fold_state_row + HEAD_DIM, 0:HEAD_DIM], state_fold)
-                                T.ascend_set_flag("MTE2_V", 6)
-                                T.ascend_wait_flag("MTE2_V", 6)
-                                # The forward recurrence equals the Triton reverse accumulation:
-                                # S <- S * decay[pos] + correction[pos] outer key[pos].
-                                state_fold_flat = T.reshape(state_fold, (HEAD_DIM * HEAD_DIM,))
+                                has_replay = fold_record >= 0 and fold_len > 0
+                                if has_replay:
+                                    T.copy(
+                                        decay_ptr[fold_record, fold_head, 0:window_size, 0:HEAD_DIM],
+                                        decay_fold,
+                                    )
+                                    T.copy(
+                                        normalized_key_ptr[fold_record, fold_head, 0:window_size, 0:HEAD_DIM],
+                                        normalized_key_fold,
+                                    )
+                                    T.copy(
+                                        correction_ptr[fold_record, fold_head, 0:window_size, 0:HEAD_DIM],
+                                        correction_fold,
+                                    )
                                 key_fold_flat = T.reshape(normalized_key_fold, (window_size * HEAD_DIM,))
                                 decay_fold_flat = T.reshape(decay_fold, (window_size * HEAD_DIM,))
                                 correction_fold_flat = T.reshape(correction_fold, (window_size * HEAD_DIM,))
-                                for pos in T.serial(window_size):
-                                    if pos < fold_len:
+                                for v_base in T.serial(HEAD_DIM // FOLD_ROWS):
+                                    T.copy(
+                                        checkpoint_ptr[
+                                            fold_state_row + v_base * FOLD_ROWS : fold_state_row
+                                            + (v_base + 1) * FOLD_ROWS,
+                                            0:HEAD_DIM,
+                                        ],
+                                        state_fold,
+                                    )
+                                    T.ascend_set_flag("MTE2_V", 6)
+                                    T.ascend_wait_flag("MTE2_V", 6)
+                                    # The forward recurrence equals the Triton reverse accumulation:
+                                    # S <- S * decay[pos] + correction[pos] outer key[pos]. Rows are
+                                    # independent, so a row window folds exactly like the full tile.
+                                    state_fold_flat = T.reshape(state_fold, (FOLD_ROWS * HEAD_DIM,))
+                                    if has_replay:
                                         with T.SimtVF(threads=SIMT_THREADS):
-                                            for i in T.Parallel(HEAD_DIM * HEAD_DIM):
+                                            for i in T.Parallel(FOLD_ROWS * HEAD_DIM):
                                                 v = i // HEAD_DIM
                                                 k = i % HEAD_DIM
-                                                state_fold_flat[i] = state_fold_flat[i] * T.Cast(
-                                                    "float32", decay_fold_flat[pos * HEAD_DIM + k]
-                                                ) + correction_fold_flat[pos * HEAD_DIM + v] * T.Cast(
-                                                    "float32", key_fold_flat[pos * HEAD_DIM + k]
-                                                )
-                                T.ascend_set_flag("V_MTE3", 8)
-                                T.ascend_wait_flag("V_MTE3", 8)
-                                T.ascend_set_flag("V_MTE3", 8)
-                                T.ascend_wait_flag("V_MTE3", 8)
-                                # Fusion probe: hand the folded state to the Cube's L1 directly (UB->L1),
-                                # so the Cube does not have to re-read the 64KB it just folded from GM.
-                                # The GM writeback below keeps the reference semantics; the Cube-side skip
-                                # lands in the next step once this path compiles and runs.
-                                if vector_id == 0:
-                                    T.copy(state_fold, S_l1_0 if fold_slot == 0 else S_l1_2)
-                                else:
-                                    T.copy(state_fold, S_l1_1 if fold_slot == 0 else S_l1_3)
-                                T.copy(state_fold, checkpoint_ptr[fold_state_row : fold_state_row + HEAD_DIM, 0:HEAD_DIM])
-                                T.ascend_set_flag("MTE3_V", 8)
-                                T.ascend_wait_flag("MTE3_V", 8)
+                                                for pos in T.serial(window_size):
+                                                    if pos < fold_len:
+                                                        state_fold_flat[i] = state_fold_flat[i] * T.Cast(
+                                                            "float32", decay_fold_flat[pos * HEAD_DIM + k]
+                                                        ) + correction_fold_flat[
+                                                            pos * HEAD_DIM + v_base * FOLD_ROWS + v
+                                                        ] * T.Cast("float32", key_fold_flat[pos * HEAD_DIM + k])
+                                    T.ascend_set_flag("V_MTE3", 8)
+                                    T.ascend_wait_flag("V_MTE3", 8)
+                                    if vector_id == 0:
+                                        if fold_slot == 0:
+                                            T.copy(state_fold, S_l1_0[v_base * FOLD_ROWS : (v_base + 1) * FOLD_ROWS, :])
+                                        else:
+                                            T.copy(state_fold, S_l1_2[v_base * FOLD_ROWS : (v_base + 1) * FOLD_ROWS, :])
+                                    else:
+                                        if fold_slot == 0:
+                                            T.copy(state_fold, S_l1_1[v_base * FOLD_ROWS : (v_base + 1) * FOLD_ROWS, :])
+                                        else:
+                                            T.copy(state_fold, S_l1_3[v_base * FOLD_ROWS : (v_base + 1) * FOLD_ROWS, :])
+                                    # The L1 write is an MTE3 op on the Vector side; the
+                                    # cross-core fold flag must not outrun it, or the Cube's
+                                    # GEMM reads a half-written checkpoint tile.
+                                    T.ascend_set_flag("MTE3_V", 8)
+                                    T.ascend_wait_flag("MTE3_V", 8)
+                                    T.copy(
+                                        state_fold,
+                                        checkpoint_ptr[
+                                            fold_state_row + v_base * FOLD_ROWS : fold_state_row
+                                            + (v_base + 1) * FOLD_ROWS,
+                                            0:HEAD_DIM,
+                                        ],
+                                    )
+                                    T.ascend_set_flag("MTE3_V", 8)
+                                    T.ascend_wait_flag("MTE3_V", 8)
                         if fold_slot == 0:
                             T.ascend_cross_core_set_flag(2, "PIPE_MTE2", 4)
                         else:
