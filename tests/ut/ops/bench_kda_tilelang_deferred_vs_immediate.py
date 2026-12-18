@@ -602,6 +602,11 @@ def parse_args() -> argparse.Namespace:
         type=int,
         help="override the layer count to bisect a per-layer fault",
     )
+    parser.add_argument(
+        "--heads",
+        type=int,
+        help="override the head count to probe a pair-distribution branch",
+    )
     return parser.parse_args()
 
 
@@ -632,11 +637,22 @@ def main() -> None:
     )
     rows = []
     try:
-        for shape in SHAPES:
+        shapes = SHAPES
+        if args.heads is not None:
+            batch, layers, _, key_dim, value_dim, query_len = SHAPES[0]
+            shapes = ((batch, layers, args.heads, key_dim, value_dim, query_len),)
+        for shape in shapes:
             for pattern in PATTERNS:
                 label = f"{shape_label(shape)} {pattern}"
                 if args.filter and args.filter not in label:
                     continue
+                if args.heads is not None:
+                    batch, _, heads, _, _, _ = shape
+                    pairs = (batch * heads + 1) // 2
+                    print(
+                        f"pair plan: tasks={batch * heads} pairs={pairs}",
+                        flush=True,
+                    )
                 stats = measure_case(args, shape, pattern)
                 imm = stats.get("immediate")
                 deferred = stats.get("tilelang")
