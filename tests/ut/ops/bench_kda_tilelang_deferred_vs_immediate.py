@@ -167,11 +167,23 @@ class Case:
             # lens the verify wrapper injects below.
             self.context.stage_replay(self.indices.shape[0], None, self.indices, None)
 
-    def step(self) -> None:
-        """One engine step (warmup only): stage, verify, then commit."""
+    def step(self, stage_sync: bool = False) -> None:
+        """One engine step (warmup only): stage, verify, then commit.
+
+        With ``stage_sync`` each stage synchronizes, so an async aicore fault
+        names the stage that raised it instead of surfacing three launches
+        later. It is a diagnostic mode: it serializes the pipeline and must
+        not be used for the measured executions.
+        """
         self.stage()
+        if stage_sync:
+            torch.npu.synchronize()
         self.launch_verify()
+        if stage_sync:
+            torch.npu.synchronize()
         self.commit()
+        if stage_sync:
+            torch.npu.synchronize()
 
     def snapshot_plan(self) -> None:
         context = self.context
@@ -503,15 +515,7 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
             deadline = time.perf_counter() + args.settle
             steps = 0
             while steps < 1 or time.perf_counter() < deadline:
-                case.stage()
-                if not args.no_sync_steps:
-                    torch.npu.synchronize()
-                case.launch_verify()
-                if not args.no_sync_steps:
-                    torch.npu.synchronize()
-                case.commit()
-                if not args.no_sync_steps:
-                    torch.npu.synchronize()
+                case.step(stage_sync=not args.no_sync_steps)
                 steps += 1
             torch.npu.synchronize()
             bad = []
