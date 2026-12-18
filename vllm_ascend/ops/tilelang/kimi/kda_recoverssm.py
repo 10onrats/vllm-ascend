@@ -820,6 +820,68 @@ def _make_correction_solve_source(window_size: int) -> str:
     return "\n".join(lines)
 
 
+def _make_fold_source(window_size: int) -> str:
+    """Vector fold of one 16-row state window.
+
+    S <- S * decay[pos] + correction[pos] outer key[pos]. Rows are independent
+    and k is contiguous, so each row folds as two 64-lane fp32 vectors. decay
+    and key are converted to fp32 in UB once per pair by the caller.
+    """
+    lines = [
+        "{",
+        "  __ubuf__ float* sp = (__ubuf__ float*)state_fold.data();",
+        "  __ubuf__ float* dp = (__ubuf__ float*)decay_fold_f32.data();",
+        "  __ubuf__ float* kp = (__ubuf__ float*)key_fold_f32.data();",
+        "  __ubuf__ float* cp = (__ubuf__ float*)correction_fold.data();",
+        "  __ubuf__ int32_t* mp = (__ubuf__ int32_t*)fold_meta.data();",
+        "  int fold_len = mp[0];",
+        "  int row_base = mp[1];",
+        f"  float c_s[{window_size * FOLD_ROWS}];",
+        "#pragma unroll",
+        f"  for (int p = 0; p < {window_size}; ++p) {{",
+        "#pragma unroll",
+        f"    for (int r = 0; r < {FOLD_ROWS}; ++r) {{ c_s[p * {FOLD_ROWS} + r] = cp[p * {HEAD_DIM} + row_base + r]; }}",
+        "  }",
+        "  pipe_barrier(PIPE_ALL);",
+        "  __VEC_SCOPE__ {",
+        "    auto pg32 = pset_b32(PAT_ALL);",
+        "    pto::RegTensor<float> vs0, vs1, vd0, vd1, vk0, vk1, vt0, vt1;",
+    ]
+    for pos in range(window_size):
+        lines.extend(
+            [
+                f"    if (fold_len > {pos}) {{",
+                f"      vlds(vd0, dp, {pos * HEAD_DIM}, NORM);",
+                f"      vlds(vd1, dp, {pos * HEAD_DIM + 64}, NORM);",
+                f"      vlds(vk0, kp, {pos * HEAD_DIM}, NORM);",
+                f"      vlds(vk1, kp, {pos * HEAD_DIM + 64}, NORM);",
+            ]
+        )
+        for r in range(FOLD_ROWS):
+            off = r * HEAD_DIM
+            scalar = f"c_s[{pos * FOLD_ROWS + r}]"
+            lines.extend(
+                [
+                    f"      vlds(vs0, sp, {off}, NORM);",
+                    f"      vlds(vs1, sp, {off + 64}, NORM);",
+                    "      vmul(vt0, vs0, vd0, pg32, MODE_ZEROING);",
+                    "      vmul(vt1, vs1, vd1, pg32, MODE_ZEROING);",
+                    f"      vaxpy(vt0, vk0, {scalar}, pg32);",
+                    f"      vaxpy(vt1, vk1, {scalar}, pg32);",
+                    f"      vsts(vt0, sp, {off}, NORM_B32, pg32);",
+                    f"      vsts(vt1, sp, {off + 64}, NORM_B32, pg32);",
+                ]
+            )
+        lines.append("    }")
+    lines.extend(
+        [
+            "  }",
+            "}",
+        ]
+    )
+    return "\n".join(lines)
+
+
 def _source_function(name, code, parameters):
     native = (
         code.replace(".data()", "")
@@ -900,6 +962,7 @@ def _make_kda_verify_kernel(
     PREPROCESS_SOURCE = _make_preprocess_source(window_size, use_lower_bound)
     GRAM_SOURCE = _make_gram_source(window_size)
     SOLVE_SOURCE = _make_correction_solve_source(window_size)
+    FOLD_SOURCE = _make_fold_source(window_size)
     source = ""
     gate_token_stride = gate_token_stride or num_heads * HEAD_DIM
     source = source + _source_function(
@@ -946,6 +1009,17 @@ def _make_kda_verify_kernel(
             ("Y_ub", "float"),
             ("c_ub", "float"),
             ("o_ub", "float"),
+        ],
+    )
+    source = source + _source_function(
+        "kda_fold",
+        FOLD_SOURCE,
+        [
+            ("state_fold", "float"),
+            ("decay_fold_f32", "float"),
+            ("key_fold_f32", "float"),
+            ("correction_fold", "float"),
+            ("fold_meta", "int32_t"),
         ],
     )
     total_tokens = T.dynamic("total_tokens")
@@ -1040,6 +1114,9 @@ def _make_kda_verify_kernel(
                 correction_fold = T.alloc_shared((window_size, HEAD_DIM), "float32")
                 decay_fold = T.alloc_shared((window_size, HEAD_DIM), "bfloat16")
                 normalized_key_fold = T.alloc_shared((window_size, HEAD_DIM), "bfloat16")
+                decay_fold_f32 = T.alloc_shared((window_size, HEAD_DIM), "float32")
+                key_fold_f32 = T.alloc_shared((window_size, HEAD_DIM), "float32")
+                fold_meta = T.alloc_shared((4,), "int32")
             s_args = T.alloc_shared((16,), "float32")
             s_meta = T.alloc_shared((16,), "int32")
             my_pairs = base_pairs if rem_pairs == 0 else base_pairs + T.if_then_else(cube_id < rem_pairs, 1, 0)
@@ -1288,9 +1365,11 @@ def _make_kda_verify_kernel(
                                         correction_ptr[fold_record, fold_head, 0:window_size, 0:HEAD_DIM],
                                         correction_fold,
                                     )
-                                key_fold_flat = T.reshape(normalized_key_fold, (window_size * HEAD_DIM,))
-                                decay_fold_flat = T.reshape(decay_fold, (window_size * HEAD_DIM,))
-                                correction_fold_flat = T.reshape(correction_fold, (window_size * HEAD_DIM,))
+                                if has_replay:
+                                    T.ascend_set_flag("MTE2_V", 5)
+                                    T.ascend_wait_flag("MTE2_V", 5)
+                                    _cast(decay_fold_f32, decay_fold, window_size * HEAD_DIM)
+                                    _cast(key_fold_f32, normalized_key_fold, window_size * HEAD_DIM)
                                 for v_base in T.serial(HEAD_DIM // FOLD_ROWS):
                                     T.copy(
                                         checkpoint_ptr[
@@ -1302,22 +1381,21 @@ def _make_kda_verify_kernel(
                                     )
                                     T.ascend_set_flag("MTE2_V", 6)
                                     T.ascend_wait_flag("MTE2_V", 6)
-                                    # The forward recurrence equals the Triton reverse accumulation:
-                                    # S <- S * decay[pos] + correction[pos] outer key[pos]. Rows are
-                                    # independent, so a row window folds exactly like the full tile.
-                                    state_fold_flat = T.reshape(state_fold, (FOLD_ROWS * HEAD_DIM,))
                                     if has_replay:
-                                        with T.SimtVF(threads=SIMT_THREADS):
-                                            for i in T.Parallel(FOLD_ROWS * HEAD_DIM):
-                                                v = i // HEAD_DIM
-                                                k = i % HEAD_DIM
-                                                for pos in T.serial(window_size):
-                                                    if pos < fold_len:
-                                                        state_fold_flat[i] = state_fold_flat[i] * T.Cast(
-                                                            "float32", decay_fold_flat[pos * HEAD_DIM + k]
-                                                        ) + correction_fold_flat[
-                                                            pos * HEAD_DIM + v_base * FOLD_ROWS + v
-                                                        ] * T.Cast("float32", key_fold_flat[pos * HEAD_DIM + k])
+                                        # Rows fold as 64-lane fp32 vectors; see _make_fold_source.
+                                        fold_meta[0] = fold_len
+                                        fold_meta[1] = v_base * FOLD_ROWS
+                                        T.evaluate(
+                                            T.call_extern(
+                                                "handle",
+                                                "kda_fold",
+                                                T.access_ptr(state_fold, "rw"),
+                                                T.access_ptr(decay_fold_f32, "rw"),
+                                                T.access_ptr(key_fold_f32, "rw"),
+                                                T.access_ptr(correction_fold, "rw"),
+                                                T.access_ptr(fold_meta, "rw"),
+                                            )
+                                        )
                                     T.ascend_set_flag("V_MTE3", 8)
                                     T.ascend_wait_flag("V_MTE3", 8)
                                     if vector_id == 0:
