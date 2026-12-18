@@ -1480,11 +1480,13 @@ class KDARecoverSSMCommitContext:
         if key.capacity < batch:
             return False
         if tilelang_commit["plan_buffer"] is None:
+            # The packed ABI checks the plan's shape against the capacity
+            # compiled into the key, which is the record cache's row count.
             tilelang_commit["plan_buffer"] = torch.empty(
-                3, self.commit_lens.shape[0], dtype=torch.int32, device=state_indices.device
+                3, self.correction_caches[0].shape[0], dtype=torch.int32, device=state_indices.device
             )
             tilelang_commit["record_arange"] = torch.arange(
-                self.commit_lens.shape[0], dtype=torch.int32, device=state_indices.device
+                self.correction_caches[0].shape[0], dtype=torch.int32, device=state_indices.device
             )
         plan_buffer = tilelang_commit["plan_buffer"]
         plan_buffer[0, :batch].copy_(self.commit_lens[:batch])
