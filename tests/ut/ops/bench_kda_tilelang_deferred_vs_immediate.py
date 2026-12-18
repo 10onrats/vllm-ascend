@@ -78,7 +78,10 @@ LOWER_BOUND = -5.0
 # Serving checkpoint pools pad each page to a 128-byte boundary; the value is
 # heads * HEAD_DIM * HEAD_DIM rounded up to that boundary.
 SERVING_PAGE_STRIDE = {32: 625152, 64: 1250304, 96: 1875456}
-PLAN_KERNELS = ("prepare_commit_plan", "compact_conv_state")
+# prepare_commit_plan must keep running: it recomputes commit_lens from the
+# counts, and the deferred gate stages those lens into the next verify's fold.
+# Its kernel name matches neither mark below, so it is never attributed.
+PLAN_KERNELS = ("compact_conv_state",)
 TRACE_ROOT = "npu_profile_trace"
 TRACE_CSVS = ("kernel_details.csv", "op_summary.csv")
 VERIFY_MARKS = ("recoverssm_verify", "kda_recoverssm_verify_cube")
@@ -561,6 +564,22 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
         for case in cases:
             if case.defer and case.label == "tilelang":
                 case.snapshot_plan()
+                # The measured executions restore the plan and stage it before
+                # every verify. Prove that this yields a pending fold: a plan
+                # the gate already consumed would silently measure the verify
+                # without its fold and understate the fused path.
+                case.arm_replay()
+                case.stage()
+                torch.npu.synchronize()
+                staged = case.context.replay_lens[: case.indices.shape[0]]
+                expects_fold = bool((case.counts > 0).any().item())
+                if expects_fold and not bool((staged > 0).any().item()):
+                    raise RuntimeError(
+                        f"deferred plan for {shape} {pattern} staged no pending fold"
+                        f" (replay_lens={staged.tolist()[:8]}); the fused path would not be measured"
+                    )
+                case.commit()
+                torch.npu.synchronize()
 
     def queue_execution(case: Case) -> None:
         case.reset_state()
