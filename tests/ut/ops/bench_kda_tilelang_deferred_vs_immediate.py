@@ -123,6 +123,10 @@ class Case:
     outputs: list
     resets: list
     defer: bool = True
+    # "auto" keeps the framework's choice (TileLang commit on Ascend 950);
+    # "triton" forces the stock Triton commit so a TileLang verify can be
+    # measured against the stronger commit baseline.
+    commit_impl: str = "auto"
     # Deferred-only steady state: the gate consumed the plan in the last
     # warmup step, so measured executions restore it from this snapshot.
     plan: tuple[torch.Tensor, ...] | None = field(default=None, repr=False)
@@ -153,7 +157,7 @@ class Case:
         # even on Ascend 950, where the framework would otherwise upgrade it
         # to the TileLang commit for every context.
         saved = recoverssm_module.HAS_TILELANG
-        if self.label == "immediate":
+        if self.label == "immediate" or self.commit_impl == "triton":
             recoverssm_module.HAS_TILELANG = False
         try:
             self.context.commit(self.counts, self.indices, self.starts)
@@ -207,7 +211,12 @@ class Case:
 
 
 def build_case(
-    shape: tuple, pattern: str, label: str, num_layers: int | None = None, defer: bool = True
+    shape: tuple,
+    pattern: str,
+    label: str,
+    num_layers: int | None = None,
+    defer: bool = True,
+    commit_impl: str = "auto",
 ) -> Case:
     batch, shape_layers, heads, key_dim, value_dim, spec_query_len = shape
     num_layers = num_layers or shape_layers
@@ -329,6 +338,7 @@ def build_case(
     return Case(
         defer=defer,
         label=label,
+        commit_impl=commit_impl,
         layers=layers,
         context=context,
         starts=starts,
@@ -507,7 +517,9 @@ def _defer_all_batches():
 @torch.inference_mode()
 def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
     wanted = args.only.split(",") if args.only else ["immediate", "tilelang"]
-    cases = tuple(build_case(shape, pattern, label, args.layers, not args.no_defer) for label in wanted)
+    cases = tuple(
+        build_case(shape, pattern, label, args.layers, not args.no_defer, args.commit) for label in wanted
+    )
     with _defer_all_batches():
         for case in cases:
             # Sustained real steps settle the frequency governor and put the
@@ -634,6 +646,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="measure TileLang verify and commit without the fused replay fold",
     )
+    parser.add_argument(
+        "--commit",
+        choices=["auto", "triton"],
+        default="auto",
+        help="'triton' forces the stock Triton commit for the tilelang path too",
+    )
     return parser.parse_args()
 
 
@@ -656,6 +674,8 @@ def main() -> None:
     print(f"operators: {recoverssm_module.__file__}")
     print("immediate: stock Triton verify + full Triton state commit")
     print("tilelang : TileLang fused-replay verify + TileLang commit")
+    if args.commit == "triton":
+        print("commit   : Triton commit forced for every path (--commit triton)")
     print(f"timing: torch_npu.profiler kernel durations (traces in {TRACE_ROOT}/)")
     print(
         f"{args.pairs} ABBA pairs ({2 * args.pairs} executions per path),"
