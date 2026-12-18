@@ -880,6 +880,10 @@ def _make_kda_verify_kernel(
     rem_pairs = pairs_total % actual_aic
     even_tasks = total_tasks % 2 == 0
     scalar_pitch = (num_heads + BETA_ALIGNMENT - 1) // BETA_ALIGNMENT * BETA_ALIGNMENT
+    # A 2D MTE copy needs both row strides on a 32-byte boundary. The beta
+    # source rows are num_heads bf16, so only a 16-head multiple is aligned;
+    # other head counts read the scalars instead of relying on padding.
+    BETA_BLOCK_COPY = num_heads % BETA_ALIGNMENT == 0
     qkv_heads = 3 * num_heads if packed_qkv else num_heads
     k_head_off = num_heads if packed_qkv else 0
     v_head_off = 2 * num_heads if packed_qkv else 0
@@ -1211,7 +1215,7 @@ def _make_kda_verify_kernel(
                                     )
                                     T.copy(raw_gate_ptr[0, bos_init + t, h_init, 0:HEAD_DIM], g_bf_0[t, 0:HEAD_DIM])
                         T.ascend_set_flag("MTE2_V", 0)
-                        if qlen_init == window_size:
+                        if BETA_BLOCK_COPY and qlen_init == window_size:
                             T.copy(
                                 raw_beta_ptr[0, bos_init : bos_init + window_size, 0:num_heads],
                                 beta_b_bf[:, 0:num_heads],
@@ -1220,9 +1224,14 @@ def _make_kda_verify_kernel(
                             _fill(beta_b_bf, 0)
                             T.ascend_set_flag("V_MTE2", 5)
                             T.ascend_wait_flag("V_MTE2", 5)
-                            for t in T.serial(window_size):
-                                if t < qlen_init:
-                                    T.copy(raw_beta_ptr[0, bos_init + t, 0:num_heads], beta_b_bf[t, 0:num_heads])
+                            with T.SimtVF(threads=SIMT_THREADS):
+                                for i in T.Parallel(window_size * num_heads):
+                                    t, h = i // num_heads, i % num_heads
+                                    beta_b_bf[t, h] = T.if_then_else(
+                                        t < qlen_init,
+                                        T.Cast("bfloat16", raw_beta_ptr[0, bos_init + t, h]),
+                                        T.Cast("bfloat16", 0.0),
+                                    )
                         T.ascend_set_flag("MTE2_V", 4)
                         s_meta[0] = b_init
                         s_meta[2] = T.int32(1)
@@ -1657,7 +1666,7 @@ def _make_kda_verify_kernel(
                                 if s_meta[0] != previous_request:
                                     T.ascend_set_flag("V_MTE2", 4)
                                     T.ascend_wait_flag("V_MTE2", 4)
-                                    if previous_length == window_size:
+                                    if BETA_BLOCK_COPY and previous_length == window_size:
                                         T.copy(
                                             raw_beta_ptr[0, previous_start : previous_start + window_size, 0:num_heads],
                                             beta_b_bf[:, 0:num_heads],
@@ -1666,11 +1675,13 @@ def _make_kda_verify_kernel(
                                         _fill(beta_b_bf, 0)
                                         T.ascend_set_flag("V_MTE2", 5)
                                         T.ascend_wait_flag("V_MTE2", 5)
-                                        for t in T.serial(window_size):
-                                            if t < previous_length:
-                                                T.copy(
-                                                    raw_beta_ptr[0, previous_start + t, 0:num_heads],
-                                                    beta_b_bf[t, 0:num_heads],
+                                        with T.SimtVF(threads=SIMT_THREADS):
+                                            for i in T.Parallel(window_size * num_heads):
+                                                t, h = i // num_heads, i % num_heads
+                                                beta_b_bf[t, h] = T.if_then_else(
+                                                    t < previous_length,
+                                                    T.Cast("bfloat16", raw_beta_ptr[0, previous_start + t, h]),
+                                                    T.Cast("bfloat16", 0.0),
                                                 )
                                     T.ascend_set_flag("MTE2_V", 4)
                                     T.ascend_wait_flag("MTE2_V", 4)
