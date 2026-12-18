@@ -501,10 +501,12 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
             # Sustained real steps settle the frequency governor and put the
             # deferred path in steady state (its pending counts equal counts).
             deadline = time.perf_counter() + args.settle
-            while time.perf_counter() < deadline:
+            steps = 0
+            while steps < 1 or time.perf_counter() < deadline:
                 case.step()
                 if not args.no_sync_steps:
                     torch.npu.synchronize()
+                steps += 1
             torch.npu.synchronize()
             bad = []
             for layer, output in enumerate(case.outputs):
@@ -665,7 +667,7 @@ def main() -> None:
         for shape in shapes:
             for pattern in PATTERNS:
                 label = f"{shape_label(shape)} {pattern}"
-                if args.shape is None and args.heads is None and args.filter and args.filter not in label:
+                if args.filter and args.filter not in label:
                     continue
                 if args.heads is not None:
                     batch, _, heads, _, _, _ = shape
