@@ -497,9 +497,27 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
                 if args.sync_steps:
                     torch.npu.synchronize()
             torch.npu.synchronize()
-            if not all(torch.isfinite(output).all().item() for output in case.outputs):
+            bad = []
+            for layer, output in enumerate(case.outputs):
+                finite = torch.isfinite(output)
+                if not bool(finite.all().item()):
+                    values = output[~finite].flatten()
+                    bad.append(
+                        (
+                            layer,
+                            int(values.numel()),
+                            bool(torch.isnan(values).any().item()),
+                            bool(torch.isinf(values).any().item()),
+                            values[:4].tolist(),
+                        )
+                    )
+            if bad:
+                context = case.context
+                lens = context.replay_lens[: case.indices.shape[0]].tolist()
+                rows = context.replay_rows[: case.indices.shape[0]].tolist()
                 raise RuntimeError(
-                    f"non-finite verify output for {shape} {pattern} ({case.label})"
+                    f"non-finite verify output for {shape} {pattern} ({case.label}):"
+                    f" {bad[:4]} replay_lens={lens[:8]} replay_rows={rows[:8]}"
                 )
         for case in cases:
             if case.label == "tilelang":
