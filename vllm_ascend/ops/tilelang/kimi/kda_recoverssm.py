@@ -1298,6 +1298,14 @@ def _make_kda_verify_kernel(
                                 T.ascend_wait_flag("V_MTE3", 8)
                                 T.ascend_set_flag("V_MTE3", 8)
                                 T.ascend_wait_flag("V_MTE3", 8)
+                                # Fusion probe: hand the folded state to the Cube's L1 directly (UB->L1),
+                                # so the Cube does not have to re-read the 64KB it just folded from GM.
+                                # The GM writeback below keeps the reference semantics; the Cube-side skip
+                                # lands in the next step once this path compiles and runs.
+                                if vector_id == 0:
+                                    T.copy(state_fold, S_l1_0 if fold_slot == 0 else S_l1_2)
+                                else:
+                                    T.copy(state_fold, S_l1_1 if fold_slot == 0 else S_l1_3)
                                 T.copy(state_fold, checkpoint_ptr[fold_state_row : fold_state_row + HEAD_DIM, 0:HEAD_DIM])
                                 T.ascend_set_flag("MTE3_V", 8)
                                 T.ascend_wait_flag("MTE3_V", 8)
