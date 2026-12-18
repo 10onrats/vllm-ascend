@@ -69,14 +69,17 @@ def main():
 
     expected = checkpoint[1 * row_stride : 1 * row_stride + dim].clone()
     for pos in range(2):
-        expected = expected * decay[0, 0, pos].float()[:, None] + (
+        # S[v, k] <- S[v, k] * decay[k] + correction[v] * key[k], the same
+        # convention as the Triton commit (final_decay is [BK]) and the
+        # validated verify fold.
+        expected = expected * decay[0, 0, pos].float()[None, :] + (
             correction[0, 0, pos].float()[:, None] * normalized_key[0, 0, pos].float()[None, :]
-        ).transpose(0, 1)
+        )
     actual = checkpoint[2 * row_stride : 2 * row_stride + dim]
     error = (actual - expected).abs().max().item()
     log(f"max abs error: {error:.6f}")
     log("PASS" if error < 1e-2 else "FAIL")
-    faulthandler.cancel_traceback_later()
+    faulthandler.cancel_dump_traceback_later()
 
 
 if __name__ == "__main__":
