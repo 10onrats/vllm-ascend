@@ -423,7 +423,7 @@ def _assign_rows(
     TileLang path launches one commit kernel per layer, so their
     durations are summed per execution.
     """
-    records = {label: [] for label in ("immediate", "tilelang")}
+    records = {label: [] for label in dict.fromkeys(sequence)}
     commit_launches = {"immediate": 1, "tilelang": num_layers}
     position = 0
     for label in sequence:
@@ -455,13 +455,13 @@ def _assign_rows(
 
 
 def _medians(records: list) -> tuple:
-    verify_means, commit_times, totals = [], [], []
+    verify_sums, commit_times, totals = [], [], []
     for verify_us, commit_us in records:
-        verify_means.append(statistics.mean(verify_us))
+        verify_sums.append(sum(verify_us))
         commit_times.append(commit_us)
         totals.append(sum(verify_us) + commit_us)
     return (
-        statistics.median(verify_means),
+        statistics.median(verify_sums),
         statistics.median(commit_times),
         statistics.median(totals),
     )
@@ -485,10 +485,8 @@ def _defer_all_batches():
 
 @torch.inference_mode()
 def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
-    cases = (
-        build_case(shape, pattern, "immediate"),
-        build_case(shape, pattern, "tilelang"),
-    )
+    wanted = args.only.split(",") if args.only else ["immediate", "tilelang"]
+    cases = tuple(build_case(shape, pattern, label) for label in wanted)
     with _defer_all_batches():
         for case in cases:
             # Sustained real steps settle the frequency governor and put the
@@ -501,8 +499,9 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
                 raise RuntimeError(
                     f"non-finite verify output for {shape} {pattern} ({case.label})"
                 )
-        tilelang_case = cases[1]
-        tilelang_case.snapshot_plan()
+        for case in cases:
+            if case.label == "tilelang":
+                case.snapshot_plan()
 
     def queue_execution(case: Case) -> None:
         case.reset_state()
@@ -517,7 +516,10 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
     # this order, which is how rows are attributed to a path.
     sequence = []
     for _ in range(args.pairs):
-        sequence += ["immediate", "tilelang", "tilelang", "immediate"]
+        if wanted == ["immediate", "tilelang"]:
+            sequence += ["immediate", "tilelang", "tilelang", "immediate"]
+        else:
+            sequence += wanted * 4
     by_label = {case.label: case for case in cases}
     known = _trace_csvs(TRACE_ROOT)
     with (
@@ -533,7 +535,8 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
             queue_execution(by_label[label])
         torch.npu.synchronize()
     rows = _new_kernel_rows(TRACE_ROOT, known)
-    records = _assign_rows(rows, sequence, num_layers=len(by_label["immediate"].layers))
+    num_layers = len(next(iter(by_label.values())).layers)
+    records = _assign_rows(rows, sequence, num_layers=num_layers)
     # Context creation registers them; drop the references so a scan's
     # cases free their caches instead of leaking through the registry.
     recoverssm_module._deferred_replay_contexts.clear()
@@ -555,6 +558,11 @@ def parse_args() -> argparse.Namespace:
         help="seconds of warmup per case to settle the frequency governor",
     )
     parser.add_argument("--filter", type=str, help="substring filter for case labels")
+    parser.add_argument(
+        "--only",
+        choices=["immediate", "tilelang"],
+        help="run a single path to isolate a kernel or a driver problem",
+    )
     return parser.parse_args()
 
 
@@ -591,15 +599,28 @@ def main() -> None:
                 if args.filter and args.filter not in label:
                     continue
                 stats = measure_case(args, shape, pattern)
-                imm, deferred = stats["immediate"], stats["tilelang"]
-                reduction = (imm[2] - deferred[2]) / imm[2] * 100
-                rows.append((shape_label(shape), pattern, imm, deferred, reduction))
-                print(
-                    f"{label}: immediate total {imm[2]:.2f} µs |"
-                    f" tilelang deferred total {deferred[2]:.2f} µs |"
-                    f" reduction {reduction:.2f}%",
-                    flush=True,
+                imm = stats.get("immediate")
+                deferred = stats.get("tilelang")
+                if imm is not None and deferred is not None:
+                    reduction = (imm[2] - deferred[2]) / imm[2] * 100
+                else:
+                    reduction = float("nan")
+                rows.append(
+                    (
+                        shape_label(shape),
+                        pattern,
+                        imm or (float("nan"),) * 3,
+                        deferred or (float("nan"),) * 3,
+                        reduction,
+                    )
                 )
+                measured = " | ".join(
+                    f"{name} verify {stats[name][0]:.2f} µs commit {stats[name][1]:.2f} µs"
+                    f" total {stats[name][2]:.2f} µs"
+                    for name in ("immediate", "tilelang")
+                    if name in stats
+                )
+                print(f"{label}: {measured}", flush=True)
     finally:
         torch.npu.synchronize()
         reset_workspace_manager()
