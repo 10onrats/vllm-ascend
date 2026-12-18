@@ -594,7 +594,7 @@ def main() -> None:
     finally:
         torch.npu.synchronize()
         reset_workspace_manager()
-        faulthandler.cancel_traceback_later()
+        faulthandler.cancel_dump_traceback_later()
     print(
         "| B / L / H / Q | Acceptance | immediate verify / layer"
         " | tilelang verify / layer | immediate commit | tilelang commit"
