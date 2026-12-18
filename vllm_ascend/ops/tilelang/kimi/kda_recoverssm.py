@@ -639,10 +639,17 @@ def _make_preprocess_source(window_size: int, use_lower_bound: bool) -> str:
         lines.append("    vcadd(vrk, vt0, pg32, MODE_ZEROING);")
         if t == 0:
             lines.append("    vector_bool zero_q, zero_k;")
+        # The fp32 sum of squares can round below zero or land on a tiny
+        # positive value; vsqrt/vdiv would then emit NaN or Inf into G_ub and
+        # every downstream Gram and solve. Clamp before the zero test.
+        lines.append("    vmaxs(vrq, vrq, 0.0f, pg32, MODE_ZEROING);")
+        lines.append("    vmaxs(vrk, vrk, 0.0f, pg32, MODE_ZEROING);")
         lines.append("    vcmps_eq(zero_q, vrq, 0.0f, pg1);")
         lines.append("    vcmps_eq(zero_k, vrk, 0.0f, pg1);")
         lines.append("    vsel(vrq, vone, vrq, zero_q);")
         lines.append("    vsel(vrk, vone, vrk, zero_k);")
+        lines.append("    vmaxs(vrq, vrq, 1e-12f, pg32, MODE_ZEROING);")
+        lines.append("    vmaxs(vrk, vrk, 1e-12f, pg32, MODE_ZEROING);")
         lines.append("    vsqrt(vsq, vrq, pg1, MODE_ZEROING);")
         lines.append("    vsqrt(vsk, vrk, pg1, MODE_ZEROING);")
         lines.append("    vdiv(vrq, vscale, vsq, pg1);")
