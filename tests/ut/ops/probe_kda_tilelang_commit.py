@@ -65,6 +65,10 @@ def main():
     plan[0, :batch] = args.count
     plan[1, :batch] = page_ids
     plan[2, :batch] = torch.arange(batch, dtype=torch.int32, device=device)
+    # Snapshot the pre-kernel state: src == dst here (the common serving case,
+    # final_state_indices == state_indices), so the post-kernel checkpoint
+    # already holds the folded state and cannot seed the reference.
+    original = checkpoint.clone()
 
     key = _layout_key(
         capacity,
@@ -80,7 +84,7 @@ def main():
     torch.npu.synchronize()
     log(f"compile+run done in {time.perf_counter() - started:.1f}s")
 
-    expected = checkpoint.clone()
+    expected = original.clone()
     for row in range(batch):
         for head in range(heads):
             base = (row + 1) * row_stride + head * HEAD_DIM
