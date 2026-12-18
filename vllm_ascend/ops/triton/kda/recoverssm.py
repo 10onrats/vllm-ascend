@@ -1496,8 +1496,9 @@ class KDARecoverSSMCommitContext:
         state_ref = self.checkpoints[0]
         pages, heads = state_ref.shape[0], state_ref.shape[1]
         row_stride = state_ref.stride(0) // 128
+        rows = (pages - 1) * row_stride + heads * 128
         state_flat = state_ref.as_strided(
-            ((pages - 1) * state_ref.stride(0) + heads * 128, 128),
+            (rows, 128),
             (128, 1),
         )
         page_ids = state_indices[:batch]
@@ -1511,7 +1512,7 @@ class KDARecoverSSMCommitContext:
                 state_flat
                 if state is state_ref
                 else state.as_strided(
-                    ((pages - 1) * state.stride(0) + heads * 128, 128),
+                    ((pages - 1) * (state.stride(0) // 128) + heads * 128, 128),
                     (128, 1),
                 )
             )
