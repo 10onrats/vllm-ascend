@@ -75,7 +75,9 @@ SHAPES = (
 )
 PATTERNS = ("full", "mixed ramp", "0/full alternating", "0/full clustered")
 LOWER_BOUND = -5.0
-SERVING_PAGE_STRIDE = {32: 625152, 64: 1250304}
+# Serving checkpoint pools pad each page to a 128-byte boundary; the value is
+# heads * HEAD_DIM * HEAD_DIM rounded up to that boundary.
+SERVING_PAGE_STRIDE = {32: 625152, 64: 1250304, 96: 1875456}
 PLAN_KERNELS = ("prepare_commit_plan", "compact_conv_state")
 TRACE_ROOT = "npu_profile_trace"
 TRACE_CSVS = ("kernel_details.csv", "op_summary.csv")
@@ -607,6 +609,10 @@ def parse_args() -> argparse.Namespace:
         type=int,
         help="override the head count to probe a pair-distribution branch",
     )
+    parser.add_argument(
+        "--shape",
+        help="override the case as batch/layers/heads/window, e.g. 3/23/96/4",
+    )
     return parser.parse_args()
 
 
@@ -638,13 +644,19 @@ def main() -> None:
     rows = []
     try:
         shapes = SHAPES
-        if args.heads is not None:
+        if args.shape is not None:
+            parts = [int(part) for part in args.shape.split("/")]
+            if len(parts) != 4:
+                raise SystemExit("--shape expects batch/layers/heads/window")
+            batch, layers, heads, query_len = parts
+            shapes = ((batch, layers, heads, 128, 128, query_len),)
+        elif args.heads is not None:
             batch, layers, _, key_dim, value_dim, query_len = SHAPES[0]
             shapes = ((batch, layers, args.heads, key_dim, value_dim, query_len),)
         for shape in shapes:
             for pattern in PATTERNS:
                 label = f"{shape_label(shape)} {pattern}"
-                if args.filter and args.filter not in label:
+                if args.shape is None and args.heads is None and args.filter and args.filter not in label:
                     continue
                 if args.heads is not None:
                     batch, _, heads, _, _, _ = shape
