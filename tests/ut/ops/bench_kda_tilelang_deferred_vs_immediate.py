@@ -191,8 +191,9 @@ class Case:
             layer.kv_cache[0].copy_(initial_conv)
 
 
-def build_case(shape: tuple, pattern: str, label: str) -> Case:
-    batch, num_layers, heads, key_dim, value_dim, spec_query_len = shape
+def build_case(shape: tuple, pattern: str, label: str, num_layers: int | None = None) -> Case:
+    batch, shape_layers, heads, key_dim, value_dim, spec_query_len = shape
+    num_layers = num_layers or shape_layers
     if key_dim != value_dim:
         raise ValueError("the table only covers square K/V heads")
     device, dtype = "npu", torch.bfloat16
@@ -275,7 +276,9 @@ def build_case(shape: tuple, pattern: str, label: str) -> Case:
             head_dim=key_dim,
             spec_query_len=spec_query_len,
             verify_inputs=(q, k, v, raw_g, raw_beta, a_log, dt_bias),
-            verify_out=torch.empty_like(v),
+            # A zero sentinel separates "kernel never wrote this token"
+            # from "kernel wrote a non-finite value".
+            verify_out=torch.zeros_like(v),
         )
         layers.append(layer)
         outputs.append(layer.verify_out)
@@ -486,7 +489,7 @@ def _defer_all_batches():
 @torch.inference_mode()
 def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
     wanted = args.only.split(",") if args.only else ["immediate", "tilelang"]
-    cases = tuple(build_case(shape, pattern, label) for label in wanted)
+    cases = tuple(build_case(shape, pattern, label, args.layers) for label in wanted)
     with _defer_all_batches():
         for case in cases:
             # Sustained real steps settle the frequency governor and put the
@@ -502,6 +505,7 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
                 finite = torch.isfinite(output)
                 if not bool(finite.all().item()):
                     values = output[~finite].flatten()
+                    bad_index = torch.nonzero(~finite)[0]
                     bad.append(
                         (
                             layer,
@@ -509,6 +513,7 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
                             bool(torch.isnan(values).any().item()),
                             bool(torch.isinf(values).any().item()),
                             values[:4].tolist(),
+                            bad_index[:4].tolist(),
                         )
                     )
             if bad:
@@ -587,6 +592,11 @@ def parse_args() -> argparse.Namespace:
         "--sync-steps",
         action="store_true",
         help="synchronize after every settle step so an aicore fault names its stage",
+    )
+    parser.add_argument(
+        "--layers",
+        type=int,
+        help="override the layer count to bisect a per-layer fault",
     )
     return parser.parse_args()
 
