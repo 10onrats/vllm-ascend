@@ -72,8 +72,9 @@ def _make_commit_jit() -> Any:
             decay_ub = T.alloc_shared((window, HEAD_DIM), "bfloat16")
             # One MTE3_MTE2 credit per AIV with a literal flag id: Ascend takes
             # the event id as an immediate, so a runtime slot index cannot
-            # address the hardware flag. Every wave, tail included, pairs its
-            # own token.
+            # address the hardware flag. The wave loop pairs the credit
+            # unconditionally at its top and bottom, so a guarded-out or tail
+            # wave keeps the balance; the epilogue drains the last one.
             T.ascend_set_flag("MTE3_MTE2", 0)
             for wave in T.serial((tasks + block_cap - 1) // block_cap):
                 task = wave * block_cap + block
@@ -84,6 +85,7 @@ def _make_commit_jit() -> Any:
                 src = PageIds[row]
                 dst = P[1, row]
                 record = P[2, row]
+                T.ascend_wait_flag("MTE3_MTE2", 0)
                 if (
                     task < tasks
                     and count > 0
@@ -95,7 +97,6 @@ def _make_commit_jit() -> Any:
                     and dst > 0
                     and dst < pages
                 ):
-                    T.ascend_wait_flag("MTE3_MTE2", 0)
                     state_row = src * row_stride + head * HEAD_DIM
                     T.copy(S[state_row : state_row + HEAD_DIM, 0:HEAD_DIM], state_ub)
                     T.copy(C[record, head, 0:count, 0:HEAD_DIM], correction_ub[0:count, 0:HEAD_DIM])
@@ -122,10 +123,7 @@ def _make_commit_jit() -> Any:
                     T.ascend_wait_flag("V_MTE3", 0)
                     dst_row = dst * row_stride + head * HEAD_DIM
                     T.copy(state_ub, S[dst_row : dst_row + HEAD_DIM, 0:HEAD_DIM])
-                    T.ascend_set_flag("MTE3_MTE2", 0)
-                else:
-                    T.ascend_wait_flag("MTE3_MTE2", 0)
-                    T.ascend_set_flag("MTE3_MTE2", 0)
+                T.ascend_set_flag("MTE3_MTE2", 0)
             T.ascend_wait_flag("MTE3_MTE2", 0)
 
     return kda_commit

@@ -503,7 +503,13 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
             deadline = time.perf_counter() + args.settle
             steps = 0
             while steps < 1 or time.perf_counter() < deadline:
-                case.step()
+                case.stage()
+                if not args.no_sync_steps:
+                    torch.npu.synchronize()
+                case.launch_verify()
+                if not args.no_sync_steps:
+                    torch.npu.synchronize()
+                case.commit()
                 if not args.no_sync_steps:
                     torch.npu.synchronize()
                 steps += 1
