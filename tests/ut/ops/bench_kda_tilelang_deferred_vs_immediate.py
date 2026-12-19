@@ -224,6 +224,8 @@ def build_case(
     num_layers: int | None = None,
     defer: bool = True,
     commit_impl: str = "auto",
+    seed: int | None = None,
+    scale: float = 1.0,
 ) -> Case:
     batch, shape_layers, heads, key_dim, value_dim, spec_query_len = shape
     num_layers = num_layers or shape_layers
@@ -233,7 +235,7 @@ def build_case(
     slots = batch + 2
     page_stride = SERVING_PAGE_STRIDE.get(heads)
     wide_stride = None if page_stride is None else 2 * page_stride
-    torch.manual_seed(20261126 + num_layers)
+    torch.manual_seed(20261126 + num_layers if seed is None else seed)
 
     def allocate(shape, dtype, strides):
         if page_stride is None:
@@ -254,31 +256,31 @@ def build_case(
             torch.float32,
             (page_stride, value_dim * key_dim, key_dim, 1),
         )
-        state.copy_(torch.randn(state.shape, dtype=torch.float32, device=device) * 0.05)
+        state.copy_(torch.randn(state.shape, dtype=torch.float32, device=device) * 0.05 * scale)
         # TileLang verify and commit require dense record caches; the serving
         # page-stride views live only in the checkpoint pool.
         correction = torch.empty(
             (slots, heads, spec_query_len, value_dim), dtype=torch.float32, device=device
         )
         correction.copy_(
-            torch.randn(correction.shape, dtype=torch.float32, device=device) * 0.05
+            torch.randn(correction.shape, dtype=torch.float32, device=device) * 0.05 * scale
         )
         kg = torch.empty((slots, heads, spec_query_len, 2 * key_dim), dtype=dtype, device=device)
-        kg.copy_(torch.randn(kg.shape, dtype=dtype, device=device) * 0.1)
+        kg.copy_(torch.randn(kg.shape, dtype=dtype, device=device) * 0.1 * scale)
         decay = torch.empty(
             (slots, heads, spec_query_len, key_dim), dtype=torch.bfloat16, device=device
         )
         decay.copy_(torch.rand(decay.shape, dtype=dtype, device=device))
         normalized_key = torch.empty_like(decay)
         normalized_key.copy_(
-            torch.randn(normalized_key.shape, dtype=dtype, device=device) * 0.05
+            torch.randn(normalized_key.shape, dtype=dtype, device=device) * 0.05 * scale
         )
         conv = allocate(
             (slots, 3 * heads * key_dim, spec_query_len + 2),
             dtype,
             (wide_stride, 1, 3 * heads * key_dim),
         )
-        conv.copy_(torch.randn(conv.shape, dtype=dtype, device=device))
+        conv.copy_(torch.randn(conv.shape, dtype=dtype, device=device) * scale)
         stored_conv = conv if is_conv_state_dim_first() else conv.transpose(-1, -2)
         # Kimi serves Q/K/V packed in one projection with raw_g separate; the
         # TileLang fast path requires exactly this layout (or it falls back).
