@@ -73,6 +73,25 @@ SHAPES = (
     (12, 11, 32, 128, 128, 6),
     (12, 11, 64, 128, 128, 6),
 )
+# The serving range the accuracy sweep covers, at the layer counts that show
+# the per-step cost: one layer isolates a single verify/commit pair, and the
+# full stack shows what the engine pays per decode step.
+SWEEP_SHAPES = (
+    (1, 1, 1, 128, 128, 4),
+    (1, 1, 96, 128, 128, 4),
+    (1, 23, 96, 128, 128, 4),
+    (4, 23, 8, 128, 128, 4),
+    (8, 1, 96, 128, 128, 4),
+    (16, 4, 64, 128, 128, 4),
+    (30, 23, 12, 128, 128, 4),
+    (30, 1, 96, 128, 128, 4),
+    (64, 1, 96, 128, 128, 4),
+    (128, 4, 32, 128, 128, 4),
+    (128, 1, 96, 128, 128, 4),
+    (256, 1, 96, 128, 128, 4),
+    (512, 1, 12, 128, 128, 4),
+    (512, 1, 96, 128, 128, 4),
+)
 PATTERNS = ("full", "mixed ramp", "0/full alternating", "0/full clustered")
 LOWER_BOUND = -5.0
 # Serving checkpoint pools pad each page to a 128-byte boundary; the value is
@@ -452,38 +471,28 @@ def _read_kernel_rows(path: str) -> list[tuple[str, float, float]]:
     return rows
 
 
-def _assign_rows(
-    rows: list[tuple[str, float, float]],
-    sequence: list[str],
-    num_layers: int,
-    commit_launches: dict[str, int],
-) -> dict[str, list]:
-    """Walk the trace in execution order: L verify kernels, then the
-    path's commit kernel(s), per execution.
+def _assign_rows(rows: list[tuple[str, float, float]], sequence: list[str]) -> dict[str, list]:
+    """Walk the trace in execution order: the verify kernels of one
+    execution, then its commit kernel(s).
 
-    The stock Triton commit covers all layers in one launch; the TileLang
-    commit launches one kernel per layer, so their durations are summed
-    per execution.
+    Both counts vary: the TileLang commit launches one kernel per layer, the
+    stock Triton commit covers every layer in one launch, and a large batch
+    splits the verify into extra launches. Consuming each mark's run keeps the
+    per-execution attribution correct without predicting either count.
     """
     records = {label: [] for label in dict.fromkeys(sequence)}
     position = 0
     for label in sequence:
         verify = []
-        for _ in range(num_layers):
+        while position < len(rows) and any(mark in rows[position][0] for mark in VERIFY_MARKS):
             name, duration, _ = rows[position]
-            if not any(mark in name for mark in VERIFY_MARKS):
-                raise RuntimeError(
-                    f"expected a verify kernel at trace row {position}, got {name!r}"
-                )
             verify.append(duration)
             position += 1
+        if not verify:
+            raise RuntimeError(f"expected a verify kernel at trace row {position}")
         commit_us = 0.0
-        for _ in range(commit_launches[label]):
+        while position < len(rows) and any(mark in rows[position][0] for mark in COMMIT_MARKS):
             name, duration, _ = rows[position]
-            if not any(mark in name for mark in COMMIT_MARKS):
-                raise RuntimeError(
-                    f"expected a commit kernel at trace row {position}, got {name!r}"
-                )
             commit_us += duration
             position += 1
         records[label].append((verify, commit_us))
@@ -528,7 +537,16 @@ def _defer_all_batches():
 def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
     wanted = args.only.split(",") if args.only else ["immediate", "tilelang"]
     cases = tuple(
-        build_case(shape, pattern, label, args.layers, not args.no_defer, args.commit) for label in wanted
+        build_case(
+            shape,
+            pattern,
+            label,
+            args.layers,
+            not args.no_defer,
+            args.commit,
+            warm_replay_only=not args.no_defer,
+        )
+        for label in wanted
     )
     with _defer_all_batches():
         for case in cases:
@@ -620,16 +638,7 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
             queue_execution(by_label[label])
         torch.npu.synchronize()
     rows = _new_kernel_rows(TRACE_ROOT, known)
-    num_layers = len(next(iter(by_label.values())).layers)
-    commit_launches = {
-        case.label: num_layers
-        if case.label == "tilelang" or case.commit_impl == "tilelang"
-        else 1
-        for case in cases
-    }
-    records = _assign_rows(
-        rows, sequence, num_layers=num_layers, commit_launches=commit_launches
-    )
+    records = _assign_rows(rows, sequence)
     # Context creation registers them; drop the references so a scan's
     # cases free their caches instead of leaking through the registry.
     recoverssm_module._deferred_replay_contexts.clear()
@@ -676,6 +685,12 @@ def parse_args() -> argparse.Namespace:
         help="override the case as batch/layers/heads/window, e.g. 3/23/96/4",
     )
     parser.add_argument(
+        "--sweep",
+        nargs="?",
+        const="",
+        help="comma-separated batch/layers/heads/window cases; bare --sweep uses the built-in list",
+    )
+    parser.add_argument(
         "--no-defer",
         action="store_true",
         help="measure TileLang verify and commit without the fused replay fold",
@@ -693,6 +708,57 @@ def parse_args() -> argparse.Namespace:
 def shape_label(shape: tuple) -> str:
     batch, num_layers, heads, _, _, spec_query_len = shape
     return f"{batch} / {num_layers} / {heads} / {spec_query_len}"
+
+
+def parse_sweep(text: str) -> tuple:
+    shapes = []
+    for item in text.split(","):
+        parts = [int(part) for part in item.split("/")]
+        if len(parts) != 4:
+            raise SystemExit("--sweep expects batch/layers/heads/window entries")
+        batch, layers, heads, query_len = parts
+        shapes.append((batch, layers, heads, 128, 128, query_len))
+    return tuple(shapes)
+
+
+def measure_sweep(args: argparse.Namespace, shapes: tuple) -> None:
+    """One row per shape for the three verify/commit combinations."""
+    configs = (
+        ("all-Triton", "immediate", "triton"),
+        ("TL commit", "immediate", "tilelang"),
+        ("defer fused", "tilelang", "auto"),
+    )
+    print(
+        f"| {'B / L / H / Q':>15} | {'all-Triton':>12} | {'TL commit':>12}"
+        f" | {'defer fused':>12} | {'fused vs Triton':>15} |",
+        flush=True,
+    )
+    print("|---|---:|---:|---:|---:|", flush=True)
+    for shape in shapes:
+        totals, fused_split = {}, None
+        for name, only, commit in configs:
+            run = argparse.Namespace(**vars(args))
+            run.only, run.commit = only, commit
+            try:
+                stats = measure_case(run, shape, "full")
+            except (RuntimeError, AssertionError, ValueError) as error:
+                print(f"{shape_label(shape)} {name}: {type(error).__name__}: {error}", flush=True)
+                continue
+            if only in stats:
+                verify_us, commit_us, total = stats[only]
+                totals[name] = total
+                if name == "defer fused":
+                    fused_split = (verify_us, commit_us)
+        cells = [f"| {shape_label(shape):>15}"]
+        cells += [
+            "| n/a" if totals.get(name) is None else f"| {totals[name]:10.2f} µs"
+            for name, _, _ in configs
+        ]
+        base, fused = totals.get("all-Triton"), totals.get("defer fused")
+        cells.append("| n/a" if not base or fused is None else f"| {(base - fused) / base * 100:14.2f}%")
+        print(" ".join(cells) + " |", flush=True)
+        if fused_split is not None:
+            print(f"{'':>15}  fused verify {fused_split[0]:.2f} µs, commit {fused_split[1]:.2f} µs", flush=True)
 
 
 def main() -> None:
@@ -719,6 +785,13 @@ def main() -> None:
         f" {args.settle:.1f}s settle per case",
         flush=True,
     )
+    if args.sweep is not None:
+        shapes = parse_sweep(args.sweep) if args.sweep else SWEEP_SHAPES
+        try:
+            measure_sweep(args, shapes)
+        finally:
+            faulthandler.cancel_dump_traceback_later()
+        return
     rows = []
     try:
         shapes = SHAPES
