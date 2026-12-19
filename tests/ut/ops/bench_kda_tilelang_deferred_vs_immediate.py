@@ -226,6 +226,7 @@ def build_case(
     commit_impl: str = "auto",
     seed: int | None = None,
     scale: float = 1.0,
+    warm_replay_only: bool = False,
 ) -> Case:
     batch, shape_layers, heads, key_dim, value_dim, spec_query_len = shape
     num_layers = num_layers or shape_layers
@@ -328,7 +329,7 @@ def build_case(
         heads_dim = heads * 128
         keys = [
             VerifyCompileKey(batch, True, indices.stride(0), heads_dim, True, replay)
-            for replay in (False, True)
+            for replay in ((True,) if warm_replay_only else (False, True))
         ]
         registry = JitWarmupRegistry(None)
         with registry.activate():
