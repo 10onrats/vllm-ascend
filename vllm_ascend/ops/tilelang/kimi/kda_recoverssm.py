@@ -951,7 +951,6 @@ def _make_push_source(window_size: int) -> str:
         "  __ubuf__ float* dp = (__ubuf__ float*)decay_fold.data();",
         "  __ubuf__ float* np = (__ubuf__ float*)key_fold.data();",
         "  __ubuf__ float* Dp = (__ubuf__ float*)push_D.data();",
-        "  __ubuf__ float* sp = (__ubuf__ float*)push_scratch.data();",
         "  __ubuf__ float* tp = (__ubuf__ float*)t1.data();",
         "  __ubuf__ int32_t* mp = (__ubuf__ int32_t*)push_meta.data();",
         "  int fold_len = mp[0];",
@@ -989,7 +988,7 @@ def _make_push_source(window_size: int) -> str:
             "  auto pg32 = pset_b32(PAT_ALL);",
             "  uint32_t one = 1;",
             "  auto pg1 = pto::CreatePredicate<float>(one);",
-            "  pto::RegTensor<float> vn0, vn1, vp0, vp1, vt0, vt1, vs0, vs1;",
+            "  pto::RegTensor<float> vn0, vn1, vp0, vp1, vt0, vt1, vs0;",
         ]
     )
     for pos in range(window_size):
@@ -1003,33 +1002,20 @@ def _make_push_source(window_size: int) -> str:
                     f"    vlds(vp1, Pp, {prow + 64}, NORM);",
                     "    vmul(vt0, vp0, vn0, pg32, MODE_ZEROING);",
                     "    vmul(vt1, vp1, vn1, pg32, MODE_ZEROING);",
+                    # The dot product sums every column, so the two half
+                    # products can be added lane-wise before a single
+                    # reduction. That keeps the half-and-half add on the V
+                    # pipe instead of a Scalar loop over the scratch buffer,
+                    # which serialized on UB->Scalar latency.
+                    "    vadd(vt0, vt0, vt1, pg32, MODE_ZEROING);",
                     "    vcadd(vs0, vt0, pg32, MODE_ZEROING);",
-                    "    vcadd(vs1, vt1, pg32, MODE_ZEROING);",
-                    f"    vsts(vs0, sp, {pos * 2 * probe_rows + r}, ONEPT_B32, pg1);",
-                    f"    vsts(vs1, sp, {pos * 2 * probe_rows + probe_rows + r}, ONEPT_B32, pg1);",
+                    f"    vsts(vs0, tp, {pos * probe_rows + r}, ONEPT_B32, pg1);",
                 ]
             )
         lines.append("  }")
     lines.extend(
         [
             "}",
-            # The Scalar sums the two half reductions; it must see the V stores.
-            # Only the V->S pair is synced: a PIPE_ALL barrier here would also
-            # drain the MTE2/MTE3 round trips the fold keeps in flight. Raw
-            # event 7 is outside the TIR V_S set {0, 3, 4}, so the codegen's
-            # per-pair remap cannot alias it.
-            "  asc_sync_notify(pipe_t::PIPE_V, pipe_t::PIPE_S, static_cast<event_t>(7));",
-            "  asc_sync_wait(pipe_t::PIPE_V, pipe_t::PIPE_S, static_cast<event_t>(7));",
-            f"  float s_s[{window_size * probe_rows}];",
-            "#pragma unroll",
-            f"  for (int p = 0; p < {window_size}; ++p) {{",
-            f"    if (fold_len > p) {{ for (int r = 0; r < {probe_rows}; ++r) {{"
-            f" s_s[p * {probe_rows} + r] = sp[p * {2 * probe_rows} + r] + sp[p * {2 * probe_rows} + {probe_rows} + r]; }} }}",
-            "  }",
-            "#pragma unroll",
-            f"  for (int p = 0; p < {window_size}; ++p) {{",
-            f"    if (fold_len > p) {{ for (int r = 0; r < {probe_rows}; ++r) {{ tp[p * {probe_rows} + r] = s_s[p * {probe_rows} + r]; }} }}",
-            "  }",
             "__VEC_SCOPE__ {",
             "  auto pg32 = pset_b32(PAT_ALL);",
             "  pto::RegTensor<float> vd0, vd1, vp0, vp1;",
@@ -1057,32 +1043,50 @@ def _make_apply_source(window_size: int) -> str:
     """Add the pushed-through correction to one task's probe GEMM output.
 
     Y[i] += sum_p t1[p][i] * c[p] over the 2 * window live probe rows.
+
+    t1 is (2 * window) x window, so the transpose the Scalar used to perform
+    and the per-row scalar multipliers both stay on the V pipe: one load
+    covers the whole table and vselr splats out the multiplier a row needs,
+    the same broadcast the fold uses for its coefficients. Dead positions
+    read the zero buffer, which keeps the row loop free of branches.
     """
     lines = [
         "{",
         "  __ubuf__ float* yp = (__ubuf__ float*)Y_ub.data();",
         "  __ubuf__ float* cp = (__ubuf__ float*)correction_fold.data();",
         "  __ubuf__ float* tp = (__ubuf__ float*)t1.data();",
+        "  __ubuf__ float* zp = (__ubuf__ float*)zero.data();",
         "  __ubuf__ int32_t* mp = (__ubuf__ int32_t*)push_meta.data();",
         "  int fold_len = mp[0];",
-        f"  float t_s[{2 * window_size * window_size}];",
-        "#pragma unroll",
-        f"  for (int i = 0; i < {2 * window_size}; ++i) {{",
-        f"    for (int p = 0; p < {window_size}; ++p) {{ t_s[i * {window_size} + p] = tp[p * {2 * window_size} + i]; }}",
-        "  }",
     ]
+    for pos in range(window_size):
+        lines.append(
+            f"  __ubuf__ float* cb{pos} = (fold_len > {pos}) ? (cp + {pos * HEAD_DIM}) : zp;"
+        )
     for h_off in (0, 64):
-        lines.extend(["  __VEC_SCOPE__ {", "    auto pg32 = pset_b32(PAT_ALL);", "    pto::RegTensor<float> vy, vc;"])
+        lines.extend(
+            [
+                "  __VEC_SCOPE__ {",
+                "    auto pg32 = pset_b32(PAT_ALL);",
+                "    pto::RegTensor<float> vy, vc, vt;",
+                "    vlds(vt, tp, 0, NORM);",
+                "    vector_u32 vtu = *(vector_u32*)(&vt);",
+            ]
+        )
         for r in range(2 * window_size):
             prow = r * HEAD_DIM + h_off
             lines.append(f"    vlds(vy, yp, {prow}, NORM);")
             for pos in range(window_size):
+                tag = f"{h_off}_{pos}_{r}"
                 lines.extend(
                     [
-                        f"    if (fold_len > {pos}) {{",
-                        f"      vlds(vc, cp, {pos * HEAD_DIM + h_off}, NORM);",
-                        f"      vaxpy(vy, vc, t_s[{r * window_size + pos}], pg32);",
-                        "    }",
+                        f"    vlds(vc, cb{pos}, {h_off}, NORM);",
+                        f"    vector_u32 vidx_{tag};",
+                        f"    vdup(vidx_{tag}, (uint32_t){pos * 2 * window_size + r}, pg32, MODE_ZEROING);",
+                        f"    vector_u32 vspu_{tag};",
+                        f"    vselr(vspu_{tag}, vtu, vidx_{tag});",
+                        f"    vector_f32 vsp_{tag} = *(vector_f32*)(&vspu_{tag});",
+                        f"    vmula(vy, vsp_{tag}, vc, pg32, MODE_ZEROING);",
                     ]
                 )
             lines.append(f"    vsts(vy, yp, {prow}, NORM_B32, pg32);")
@@ -1335,6 +1339,7 @@ def _make_kda_verify_kernel(
             ("Y_ub", "float"),
             ("correction_fold", "float"),
             ("t1", "float"),
+            ("zero", "float"),
             ("push_meta", "int32_t"),
         ],
     )
@@ -1443,8 +1448,10 @@ def _make_kda_verify_kernel(
                 push_D = T.alloc_shared((HEAD_DIM,), "float32")
                 push_rows = 2 * window_size
                 push_scratch = T.alloc_shared((window_size * 2 * push_rows,), "float32")
-                t1_0 = T.alloc_shared((window_size * push_rows,), "float32")
-                t1_1 = T.alloc_shared((window_size * push_rows,), "float32")
+                # apply loads t1 with one 64-lane vlds, so the table is padded
+                # to a full vector even though only 2 * window rows are live.
+                t1_0 = T.alloc_shared((window_size * push_rows * 2,), "float32")
+                t1_1 = T.alloc_shared((window_size * push_rows * 2,), "float32")
                 fold_meta = T.alloc_shared((4,), "int32")
                 push_meta_0 = T.alloc_shared((4,), "int32")
                 push_meta_1 = T.alloc_shared((4,), "int32")
@@ -2094,9 +2101,10 @@ def _make_kda_verify_kernel(
                                 if use_replay:
                                     # The Cube GEMMed the unfolded checkpoint with
                                     # decay-scaled probes; add the pushed-through
-                                    # rank-len term before the solve. t1 was written
-                                    # by the Scalar in the previous iteration, so
-                                    # the Scalar reads below are already ordered.
+                                    # rank-len term before the solve. Both t1 and
+                                    # the correction stay on the V pipe: the
+                                    # previous iteration's push wrote them and the
+                                    # V_MTE3 barrier above already drained it.
                                     prev_len = T.min(replay_lens_ub[previous_request], window_size)
                                     if (replay_rows_ub[previous_request] >= 0) & (prev_len > 0):
                                         if prev_slot == 0:
@@ -2107,6 +2115,7 @@ def _make_kda_verify_kernel(
                                                     T.access_ptr(Y_ub, "rw"),
                                                     T.access_ptr(correction_fold_0, "rw"),
                                                     T.access_ptr(t1_0, "rw"),
+                                                    T.access_ptr(fold_zero, "r"),
                                                     T.access_ptr(push_meta_0, "rw"),
                                                 )
                                             )
@@ -2118,6 +2127,7 @@ def _make_kda_verify_kernel(
                                                     T.access_ptr(Y_ub, "rw"),
                                                     T.access_ptr(correction_fold_1, "rw"),
                                                     T.access_ptr(t1_1, "rw"),
+                                                    T.access_ptr(fold_zero, "r"),
                                                     T.access_ptr(push_meta_1, "rw"),
                                                 )
                                             )
