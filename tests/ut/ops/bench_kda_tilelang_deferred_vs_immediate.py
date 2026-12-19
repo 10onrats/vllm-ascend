@@ -129,6 +129,8 @@ class Case:
     # "auto" keeps the framework's choice (TileLang commit on Ascend 950);
     # "triton" forces the stock Triton commit so a TileLang verify can be
     # measured against the stronger commit baseline.
+    # "tilelang" keeps the TileLang commit for the stock Triton verify too,
+    # which is what serving actually runs on Ascend 950 today.
     commit_impl: str = "auto"
     # Deferred-only steady state: the gate consumed the plan in the last
     # warmup step, so measured executions restore it from this snapshot.
@@ -156,11 +158,13 @@ class Case:
             self.launch_verify_layer(layer)
 
     def commit(self) -> None:
-        # The stock path is the comparison baseline: keep its Triton commit
-        # even on Ascend 950, where the framework would otherwise upgrade it
-        # to the TileLang commit for every context.
+        # The stock path keeps its Triton commit unless the caller asked for
+        # the framework's own Ascend 950 upgrade, so both combinations of
+        # verify and commit implementations stay measurable.
         saved = recoverssm_module.HAS_TILELANG
-        if self.label == "immediate" or self.commit_impl == "triton":
+        if self.commit_impl == "triton" or (
+            self.label == "immediate" and self.commit_impl != "tilelang"
+        ):
             recoverssm_module.HAS_TILELANG = False
         try:
             self.context.commit(self.counts, self.indices, self.starts)
@@ -449,16 +453,16 @@ def _assign_rows(
     rows: list[tuple[str, float, float]],
     sequence: list[str],
     num_layers: int,
+    commit_launches: dict[str, int],
 ) -> dict[str, list]:
     """Walk the trace in execution order: L verify kernels, then the
     path's commit kernel(s), per execution.
 
-    The immediate path commits all layers in one Triton launch; the
-    TileLang path launches one commit kernel per layer, so their
-    durations are summed per execution.
+    The stock Triton commit covers all layers in one launch; the TileLang
+    commit launches one kernel per layer, so their durations are summed
+    per execution.
     """
     records = {label: [] for label in dict.fromkeys(sequence)}
-    commit_launches = {"immediate": 1, "tilelang": num_layers}
     position = 0
     for label in sequence:
         verify = []
@@ -614,7 +618,15 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
         torch.npu.synchronize()
     rows = _new_kernel_rows(TRACE_ROOT, known)
     num_layers = len(next(iter(by_label.values())).layers)
-    records = _assign_rows(rows, sequence, num_layers=num_layers)
+    commit_launches = {
+        case.label: num_layers
+        if case.label == "tilelang" or case.commit_impl == "tilelang"
+        else 1
+        for case in cases
+    }
+    records = _assign_rows(
+        rows, sequence, num_layers=num_layers, commit_launches=commit_launches
+    )
     # Context creation registers them; drop the references so a scan's
     # cases free their caches instead of leaking through the registry.
     recoverssm_module._deferred_replay_contexts.clear()
@@ -667,9 +679,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--commit",
-        choices=["auto", "triton"],
+        choices=["auto", "triton", "tilelang"],
         default="auto",
-        help="'triton' forces the stock Triton commit for the tilelang path too",
+        help="'triton' forces the stock Triton commit for the tilelang path too;"
+        " 'tilelang' keeps the TileLang commit for the immediate path too",
     )
     return parser.parse_args()
 
@@ -695,6 +708,8 @@ def main() -> None:
     print("tilelang : TileLang fused-replay verify + TileLang commit")
     if args.commit == "triton":
         print("commit   : Triton commit forced for every path (--commit triton)")
+    elif args.commit == "tilelang":
+        print("commit   : TileLang commit forced for every path (--commit tilelang)")
     print(f"timing: torch_npu.profiler kernel durations (traces in {TRACE_ROOT}/)")
     print(
         f"{args.pairs} ABBA pairs ({2 * args.pairs} executions per path),"
