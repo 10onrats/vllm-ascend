@@ -1719,10 +1719,6 @@ def _make_kda_verify_kernel(
                             current_page = state_indices_ptr[current_request]
                             current_start = query_start_ptr[current_request]
                             current_length = query_start_ptr[current_request + 1] - current_start
-                            if use_replay:
-                                fold_record = replay_rows_ub[current_request]
-                                fold_len = T.min(replay_lens_ub[current_request], window_size)
-                                has_replay = (fold_record >= 0) & (fold_len > 0) & (current_page > null_block_id)
                             if current_page > null_block_id:
                                 s_args[0] = a_exp_all_ub[current_head]
                                 if cur_slot == 0:
@@ -1914,6 +1910,15 @@ def _make_kda_verify_kernel(
                             current_page = state_indices_ptr[current_request]
                             current_start = query_start_ptr[current_request]
                             current_length = query_start_ptr[current_request + 1] - current_start
+                            if use_replay:
+                                # Defined in the block that consumes it: with an
+                                # odd task count cur_in_bounds is a runtime
+                                # expression, so each block gets its own TIR
+                                # frame and a variable from the sibling block
+                                # is outside its defining region.
+                                fold_record = replay_rows_ub[current_request]
+                                fold_len = T.min(replay_lens_ub[current_request], window_size)
+                                has_replay = (fold_record >= 0) & (fold_len > 0) & (current_page > null_block_id)
                             if current_page > null_block_id:
                                 T.ascend_wait_flag("MTE3_V", 1)
                                 T.ascend_wait_flag("MTE3_V", 3)
