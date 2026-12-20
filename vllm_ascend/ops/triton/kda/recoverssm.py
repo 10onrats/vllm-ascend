@@ -109,12 +109,6 @@ def _kda_gate(
     return -A * softplus_gate
 
 
-@triton.heuristics(
-    {
-        "HAS_RECORD_INDICES": lambda args: args["record_indices_ptr"] is not None,
-        "HAS_REPLAY": lambda args: args["replay_commit_lens_ptr"] is not None,
-    },
-)
 @triton.jit
 def _kda_recoverssm_verify_kernel(
     q_ptr,
@@ -130,8 +124,6 @@ def _kda_recoverssm_verify_kernel(
     out_ptr,
     query_start_loc_ptr,
     state_indices_ptr,
-    record_indices_ptr,
-    replay_commit_lens_ptr,
     lower_bound,
     null_block_id,
     stride_q_token,
@@ -159,18 +151,12 @@ def _kda_recoverssm_verify_kernel(
     BK: tl.constexpr,
     BV: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
-    HAS_RECORD_INDICES: tl.constexpr,
-    HAS_REPLAY: tl.constexpr,
-    UNROLL_REPLAY: tl.constexpr,
     decay_cache_ptr,
     normalized_key_cache_ptr,
     SPEC_QUERY_LEN: tl.constexpr = 0,
 ):
     # Advance a register-held checkpoint and record each token's compact
     # correction/key/gate; persistent checkpoint pages remain read-only.
-    # With record_indices, records are indexed by record slot rather than by
-    # batch position, so a request's records survive batch-order changes
-    # between steps.
     pid_v = tl.program_id(0)
     pid_b = tl.program_id(2)
     pid_h = tl.program_id(1)
@@ -179,14 +165,7 @@ def _kda_recoverssm_verify_kernel(
     eos = tl.load(query_start_loc_ptr + (pid_b + 1) * stride_query_start_loc).to(tl.int64)
     query_len = eos - bos
     state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(tl.int64)
-    # The record row defaults to the request's batch row (the records pool is
-    # sized and indexed like the stock verify's); record_indices overrides it
-    # with the request's record slot (no scratch row: padding rows are -1).
     record_row = pid_b.to(tl.int64)
-    if HAS_RECORD_INDICES:
-        record_row = tl.load(record_indices_ptr + pid_b).to(tl.int64)
-        if record_row < 0:
-            return
 
     offs_k = tl.arange(0, BK)
     offs_v = pid_v * BV + tl.arange(0, BV)
@@ -237,94 +216,6 @@ def _kda_recoverssm_verify_kernel(
         mask=mask_k,
         other=0.0 if mask_k is not None else None,
     ).to(tl.float32)
-
-    # Fused replay: fold the previous step's accepted tokens into the
-    # checkpoint before this verify advances it. The state is already in
-    # registers, so the replay reuses this load instead of a separate commit
-    # kernel's load + launch; the folded state is written back in place so the
-    # next step (which passes no replay) reads it. The state load above stays
-    # a single top-level site: splitting it per branch makes the Ascend
-    # compiler allocate a separate multi-buffered UB slot per site and
-    # overflow the 248 KiB A5 budget.
-    if HAS_REPLAY:
-        commit_len = tl.load(replay_commit_lens_ptr + pid_b)
-        if commit_len > 0:
-            replay_correction_ptr = (
-                correction_cache_ptr
-                + record_row * stride_correction_block
-                + pid_h * stride_correction_head
-            )
-            # The fused replay consumes the same cached decay and normalized
-            # keys the commit kernel reads, so it skips the per-token
-            # normalization and gate recomputation.
-            replay_decay_ptr = decay_cache_ptr + (
-                (record_row * tl.num_programs(1) + pid_h) * SPEC_QUERY_LEN * K
-            )
-            replay_normalized_key_ptr = normalized_key_cache_ptr + (
-                (record_row * tl.num_programs(1) + pid_h) * SPEC_QUERY_LEN * K
-            )
-            final_decay = tl.full([BK], 1.0, tl.float32)
-            final_correction = tl.zeros([BV, BK], tl.float32)
-            # The in-place replay writes no boundary snapshot, so full
-            # BV x BK placeholders would hold a whole UB matrix for values
-            # that are only passed through.
-            pass_decay = tl.full([1], 1.0, tl.float32)
-            pass_correction = tl.zeros([1, 1], tl.float32)
-            # The unrolled form trades code footprint and compile-time
-            # resource for a dropped dynamic loop bound; the env knob A/Bs
-            # the two without a code flip.
-            if UNROLL_REPLAY:
-                for reverse_offset in tl.static_range(SPEC_QUERY_LEN):
-                    if reverse_offset < commit_len:
-                        final_decay, final_correction, _, _ = _accumulate_kda_commit_step(
-                            replay_correction_ptr,
-                            commit_len - reverse_offset - 1,
-                            offs_k,
-                            offs_v,
-                            mask_k,
-                            mask_v,
-                            stride_correction_pos,
-                            stride_correction_dim,
-                            0,
-                            final_decay,
-                            final_correction,
-                            pass_decay,
-                            pass_correction,
-                            K,
-                            False,
-                            replay_decay_ptr,
-                            replay_normalized_key_ptr,
-                        )
-            else:
-                for reverse_offset in range(0, tl.minimum(commit_len, SPEC_QUERY_LEN)):
-                    final_decay, final_correction, _, _ = _accumulate_kda_commit_step(
-                        replay_correction_ptr,
-                        commit_len - reverse_offset - 1,
-                        offs_k,
-                        offs_v,
-                        mask_k,
-                        mask_v,
-                        stride_correction_pos,
-                        stride_correction_dim,
-                        0,
-                        final_decay,
-                        final_correction,
-                        pass_decay,
-                        pass_correction,
-                        K,
-                        False,
-                        replay_decay_ptr,
-                        replay_normalized_key_ptr,
-                    )
-            state = state * final_decay[None, :] + final_correction
-            final_ptrs = (
-                state_ptr
-                + state_idx * stride_state_block
-                + pid_h * stride_state_head
-                + offs_v[:, None] * stride_state_v
-                + offs_k[None, :] * stride_state_k
-            )
-            tl.store(final_ptrs, state, mask=mask_state)
 
     for token_offset in range(tl.maximum(query_len - 1, 0)):
         token = bos + token_offset
@@ -707,31 +598,17 @@ def kda_recoverssm_verify(
     spec_query_len: int,
     *,
     out: torch.Tensor | None = None,
-    record_indices: torch.Tensor | None = None,
-    replay_commit_lens: torch.Tensor | None = None,
     decay_cache: torch.Tensor,
     normalized_key_cache: torch.Tensor,
     chunked_workspace: KDAChunkedVerifyWorkspace | None = None,
 ) -> torch.Tensor:
     """Verify a KDA speculative window without modifying its checkpoint.
 
-    Request ``b`` writes its verify records to row ``b`` of the records, or to
-    row ``record_indices[b]`` when given (records indexed by request slot so
-    they survive batch-order changes between steps).
-
-    With ``replay_commit_lens`` (fused path), the kernel first folds the
-    previous step's accepted tokens into the checkpoint in place, so no
-    separate commit kernel is needed for them.
-
-    Without explicit plan arguments, the wrapper reads the staged buffers of
-    the context bound to these caches (persistent tensors the metadata
-    builder rewrites in place each step).
+    Request ``b`` writes its verify records to row ``b`` of the record
+    caches. Routing records through request slots and folding the previous
+    step's accepted tokens inside the verify is the TileLang fused kernel's
+    job (``vllm_ascend.ops.tilelang.kimi.kda_recoverssm``).
     """
-    if record_indices is None and replay_commit_lens is None:
-        context = _find_replay_context(checkpoint_state)
-        if context is not None and context.replay_staged:
-            record_indices = context.replay_rows
-            replay_commit_lens = context.replay_lens
     if q.ndim != 4 or q.shape[0] != 1:
         raise ValueError("KDA RecoverSSM q must have shape [1, tokens, heads, dim]")
     _, total_tokens, num_heads, key_dim = q.shape
@@ -812,17 +689,8 @@ def kda_recoverssm_verify(
             state_indices,
             out,
         )
-    ) or (record_indices is not None and record_indices.device != device):
+    ):
         raise ValueError("KDA RecoverSSM inputs must be on the same device")
-    if replay_commit_lens is not None:
-        if replay_commit_lens.device != device:
-            raise ValueError("KDA RecoverSSM replay inputs must be on the same device")
-        if replay_commit_lens.shape[0] < batch:
-            raise ValueError("KDA RecoverSSM replay plan must cover every request")
-        if record_indices is None:
-            raise ValueError("KDA RecoverSSM replay requires record indices")
-        if record_indices.shape[0] < batch:
-            raise ValueError("KDA RecoverSSM record indices must cover every request")
     if total_tokens == 0:
         return out
 
@@ -879,8 +747,6 @@ def kda_recoverssm_verify(
         out,
         query_start_loc,
         state_indices,
-        record_indices,
-        replay_commit_lens,
         lower_bound or 0.0,
         NULL_BLOCK_ID,
         q.stride(1),
@@ -909,7 +775,6 @@ def kda_recoverssm_verify(
         BV=block_v,
         USE_LOWER_BOUND=lower_bound is not None,
         SPEC_QUERY_LEN=spec_query_len,
-        UNROLL_REPLAY=is_a5,
         decay_cache_ptr=decay_cache,
         normalized_key_cache_ptr=normalized_key_cache,
         num_warps=4,
@@ -988,6 +853,23 @@ class KDARecoverSSMCommitContext:
             ):
                 return False
         return True
+
+    @property
+    def fused_verify_ready(self) -> bool:
+        """Whether every bound layer's TileLang fused verify can fold a replay.
+
+        Only that kernel routes records to the staged rows and folds the
+        pending lens. A model or layout without it must run the stock
+        pipeline unstaged, so the metadata builder skips ``stage_replay``.
+        """
+        if not (HAS_TILELANG and is_950()):
+            return False
+        from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import VERIFY_OWNER_ATTRIBUTE
+
+        return all(
+            getattr(getattr(correction, VERIFY_OWNER_ATTRIBUTE, None), "kernel", None) is not None
+            for correction in self.correction_caches
+        )
 
     @classmethod
     def find_for_layers(cls, layers: Sequence[Any]) -> "KDARecoverSSMCommitContext | None":
@@ -1301,7 +1183,7 @@ class KDARecoverSSMCommitContext:
         )
         self.replay_owner[safe_slots] = torch.where(
             owner_ok,
-            torch.full_like(self.replay_owner, NULL_BLOCK_ID),
+            torch.full_like(safe_slots, NULL_BLOCK_ID, dtype=self.replay_owner.dtype),
             self.replay_owner[safe_slots],
         )
         self.replay_owner_slot[states.clamp(min=0)] = torch.where(

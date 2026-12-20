@@ -112,7 +112,7 @@ def test_recoverssm_real_builder_propagates_pcp_context(for_capture):
             cudagraph_mode=CUDAGraphMode.FULL if for_capture else CUDAGraphMode.NONE,
         )
     # Avoid allocating model-layer state; the metadata builders themselves are real.
-    recoverssm_context = SimpleNamespace(is_bound_to=lambda layers: True)
+    recoverssm_context = SimpleNamespace(is_bound_to=lambda layers: True, fused_verify_ready=False)
     builder.recoverssm_context = recoverssm_context
     common = create_common_attn_metadata(BatchSpec(seq_lens=[8] * 4, query_lens=[1] * 4), 16, device)
     context = SimpleNamespace(
@@ -168,7 +168,7 @@ def test_recoverssm_commit_uses_corrected_lengths_across_page_boundary():
         mamba_cache_mode="align",
         block_size=16,
     )
-    builder.recoverssm_context = SimpleNamespace(is_bound_to=lambda layers: True)
+    builder.recoverssm_context = SimpleNamespace(is_bound_to=lambda layers: True, fused_verify_ready=False)
     common = create_common_attn_metadata(BatchSpec(seq_lens=[33, 17], query_lens=[3, 2]), 16, device)
     if not vllm_version_is("0.34.0"):
         # The native Mamba policy reserves draft slots beyond the last live page.
@@ -185,3 +185,34 @@ def test_recoverssm_commit_uses_corrected_lengths_across_page_boundary():
         common.block_table_tensor[0, 2].item(),
         common.block_table_tensor[1, 0].item(),
     ]
+
+
+def test_deferred_replay_stages_only_with_a_fused_verify():
+    """The Triton verifier ignores a staged plan, so a step may only defer
+    once every layer's TileLang fused verify can fold it."""
+    builder = AscendKimiKDARecoverSSMMetadataBuilder.__new__(AscendKimiKDARecoverSSMMetadataBuilder)
+    builder.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    builder.layer_names = []
+    context = SimpleNamespace(is_bound_to=lambda layers: True, fused_verify_ready=False, stage_replay=MagicMock())
+    builder.recoverssm_context = context
+    m = SimpleNamespace(is_prefilling=torch.zeros(2, dtype=torch.bool))
+    commit = SimpleNamespace(
+        request_indices=torch.tensor([1, 0], dtype=torch.int32),
+        state_indices=torch.tensor([[3], [4]], dtype=torch.int32),
+    )
+    metadata = SimpleNamespace(num_spec_decodes=2, recoverssm_commit=commit)
+
+    builder._stage_deferred_replay(m, metadata, None)
+    context.stage_replay.assert_not_called()
+
+    context.fused_verify_ready = True
+    builder._stage_deferred_replay(m, metadata, None)
+    context.stage_replay.assert_called_once()
+    count, requests, states, eager = context.stage_replay.call_args.args
+    assert count == 2
+    assert eager is None
+    torch.testing.assert_close(requests, commit.request_indices)
+    torch.testing.assert_close(states, commit.state_indices[:, 0])

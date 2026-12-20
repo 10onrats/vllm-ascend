@@ -533,15 +533,15 @@ def kda_recoverssm_verify(
     out: torch.Tensor | None = None,
     decay_cache: torch.Tensor,
     normalized_key_cache: torch.Tensor,
-    record_indices: torch.Tensor | None = None,
-    replay_commit_lens: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Verify with the prepared worker backend or the Triton fallback.
 
     Worker setup attaches private Python metadata to the correction tensor;
     no addresses or process-global registry are used. Views/clones without
     this binding use the existing verifier. A default output is borrowed
-    until the next Verify in this workspace execution slot.
+    until the next Verify in this workspace execution slot. A staged replay
+    never takes the fallback: only this kernel folds the pending rows and
+    routes the step's records to their request slots.
     """
     arguments = (
         q,
@@ -560,33 +560,35 @@ def kda_recoverssm_verify(
         spec_query_len,
     )
     owner = getattr(correction_cache, VERIFY_OWNER_ATTRIBUTE, None)
-    if record_indices is None and replay_commit_lens is None:
-        context = _find_replay_context(checkpoint_state)
-        if context is not None and context.replay_staged:
-            record_indices = context.replay_rows
-            replay_commit_lens = context.replay_lens
+    context = _find_replay_context(checkpoint_state)
+    staged = context is not None and context.replay_staged
     if owner is not None:
         if out is None:
             out = owner.output(v)
         if out is not None:
+            # The context sizes its plan for the request capacity.
+            batch = state_indices.shape[0]
             result = _launch_kda_recoverssm_verify(
                 *arguments,
                 out=out,
                 decay_cache=decay_cache,
                 normalized_key_cache=normalized_key_cache,
-                record_indices=record_indices,
-                replay_commit_lens=replay_commit_lens,
+                record_indices=context.replay_rows[:batch] if staged else None,
+                replay_commit_lens=context.replay_lens[:batch] if staged else None,
                 owner=owner,
             )
             if result is not None:
                 return result
+    if staged:
+        raise RuntimeError(
+            "KDA RecoverSSM replay is staged but this layer has no usable TileLang "
+            "fused verify; the Triton fallback cannot fold the pending rows."
+        )
     return _fallback_verify(
         *arguments,
         out=out,
         decay_cache=decay_cache,
         normalized_key_cache=normalized_key_cache,
-        record_indices=record_indices,
-        replay_commit_lens=replay_commit_lens,
     )
 
 

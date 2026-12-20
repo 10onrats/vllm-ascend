@@ -55,3 +55,30 @@ def test_mixed_projection_strided_beta_uses_fallback(case, monkeypatch):
     monkeypatch.setattr(verify, "_fallback_verify", fallback)
     assert verify.kda_recoverssm_verify(**values) is values["out"]
     fallback.assert_called_once()
+
+
+def test_staged_replay_is_sliced_to_the_batch_and_never_falls_back(case, monkeypatch):
+    owner, values = case
+    # The context sizes its plan for the request capacity, not this step's batch.
+    plan = SimpleNamespace(
+        replay_staged=True,
+        replay_rows=torch.arange(8, dtype=torch.int32),
+        replay_lens=torch.ones(8, dtype=torch.int32),
+    )
+    monkeypatch.setattr(verify, "_find_replay_context", lambda _state: plan)
+    launch = Mock(return_value=values["out"])
+    fallback = Mock(side_effect=AssertionError("A staged replay must not fall back"))
+    monkeypatch.setattr(verify, "_launch_kda_recoverssm_verify", launch)
+    monkeypatch.setattr(verify, "_fallback_verify", fallback)
+
+    assert verify.kda_recoverssm_verify(**values) is values["out"]
+    kwargs = launch.call_args.kwargs
+    assert kwargs["record_indices"].tolist() == [0, 1]
+    assert kwargs["replay_commit_lens"].tolist() == [1, 1]
+
+    # The pending rows were never folded by the commit; dropping them silently
+    # would corrupt the checkpoint, so an unusable fused verify is an error.
+    launch.return_value = None
+    with pytest.raises(RuntimeError, match="replay is staged"):
+        verify.kda_recoverssm_verify(**values)
+    fallback.assert_not_called()

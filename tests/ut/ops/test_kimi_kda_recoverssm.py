@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_ascend.ops.tilelang.kimi import kda_recoverssm as tilelang_verify
 from vllm_ascend.ops.triton.kda import recoverssm
 
 
@@ -70,6 +71,26 @@ def test_context_binds_request_records_and_detects_rebinding():
     layers[0].kv_cache = old
     layers[0].recoverssm_records.key_gate = layers[0].recoverssm_records.key_gate.clone()
     assert not context.is_bound_to(layers)
+
+
+def test_fused_verify_ready_needs_a_bound_kernel_on_every_layer(monkeypatch):
+    layers = [make_layer() for _ in range(2)]
+    context = recoverssm.KDARecoverSSMCommitContext.create(layers, spec_query_len=4, max_num_reqs=4)
+    assert not context.fused_verify_ready
+
+    monkeypatch.setattr(recoverssm, "is_950", lambda: True)
+    monkeypatch.setattr(recoverssm, "HAS_TILELANG", True)
+    assert not context.fused_verify_ready
+
+    for correction in context.correction_caches:
+        setattr(correction, tilelang_verify.VERIFY_OWNER_ATTRIBUTE, SimpleNamespace(kernel=None))
+    assert not context.fused_verify_ready
+
+    # One unbound layer keeps the whole step on the stock pipeline.
+    setattr(context.correction_caches[0], tilelang_verify.VERIFY_OWNER_ATTRIBUTE, SimpleNamespace(kernel=object()))
+    assert not context.fused_verify_ready
+    setattr(context.correction_caches[1], tilelang_verify.VERIFY_OWNER_ATTRIBUTE, SimpleNamespace(kernel=object()))
+    assert context.fused_verify_ready
 
 
 @pytest.mark.parametrize("key_gate_dtype", [torch.float16, torch.bfloat16])

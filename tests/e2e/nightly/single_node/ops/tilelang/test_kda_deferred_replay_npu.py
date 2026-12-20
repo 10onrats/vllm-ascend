@@ -3,12 +3,14 @@
 """Deferred RecoverSSM commit folds must reproduce the stock pipeline.
 
 The deferred mode moves the accepted-token fold out of the commit kernel
-into the next step's verify kernel (which loads the checkpoint anyway),
-guarded by the batch threshold in
-``vllm_ascend.ops.triton.kda.recoverssm``. These tests drive the serving
-sequence per speculative step — the builder's ``stage_replay``, the verify
-wrapper's plan injection (called without explicit plan arguments, exactly
-as the model does) and the gated commit — and require:
+into the next step's TileLang fused verify kernel (which loads the
+checkpoint anyway). The plan, the batch threshold and the eager-row commit
+live in ``vllm_ascend.ops.triton.kda.recoverssm``; the fold itself is the
+TileLang kernel in ``vllm_ascend.ops.tilelang.kimi.kda_recoverssm``. These
+tests drive the serving sequence per speculative step — the builder's
+``stage_replay``, the verify wrapper's plan injection (called without
+explicit plan arguments, exactly as the model does) and the gated commit —
+and require:
 
     1. every deferral pattern (steady, deferred→immediate hybrid flips,
        immediate→deferred) to match the stock commit-then-verify pipeline
@@ -37,25 +39,43 @@ import pytest
 import torch
 
 pytest.importorskip("torch_npu")
+pytest.importorskip("tilelang.ascend")
 
+from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first  # noqa: E402
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID  # noqa: E402
+from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager  # noqa: E402
+
+import vllm_ascend.ops.tilelang.kimi.kda_recoverssm as tilelang_verify  # noqa: E402
+import vllm_ascend.ops.triton.kda.recoverssm as recoverssm_module  # noqa: E402
 from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.test_kda_recoverssm_npu import (  # noqa: E402
     assert_accuracy,
     reference,
 )
-from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first  # noqa: E402
-from vllm.v1.attention.backends.utils import NULL_BLOCK_ID  # noqa: E402
-
-import vllm_ascend.ops.triton.kda.recoverssm as recoverssm_module  # noqa: E402
-from vllm_ascend.ops.triton.kda.recoverssm import (  # noqa: E402
-    KDARecoverSSMCommitContext,
-    kda_recoverssm_verify,
-)
+from vllm_ascend.device.device_config import is_950  # noqa: E402
+from vllm_ascend.ops.tilelang import HAS_TILELANG  # noqa: E402
+from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import kda_recoverssm_verify  # noqa: E402
+from vllm_ascend.ops.triton.kda.recoverssm import KDARecoverSSMCommitContext  # noqa: E402
 
 HEADS = 4
 DIM = 128
 SPEC_QUERY_LEN = 4
 NUM_BLOCKS = 16
 MAX_REQS = 8
+
+pytestmark = [
+    pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950"),
+    pytest.mark.skip_global_cleanup,
+]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def worker_workspace():
+    torch.npu.set_device(0)
+    reset_workspace_manager()
+    init_workspace_manager(torch.device("npu", 0))
+    yield
+    torch.npu.synchronize()
+    reset_workspace_manager()
 
 
 def _npuskip():
@@ -93,8 +113,19 @@ def _make_layer(seed=0, num_records=MAX_REQS, num_blocks=NUM_BLOCKS):
     )
 
 
+def _bind_fused_verify(layer):
+    # Bind the TileLang fused verify to this layer's caches; kernels compile
+    # lazily on the first launch of each (batch, replay) key.
+    tilelang_verify.prepare_kda_verify([layer])
+    tilelang_verify.register_kda_verify({"layer": layer}, warmup=False)
+    owner = getattr(layer.recoverssm_records.correction, tilelang_verify.VERIFY_OWNER_ATTRIBUTE)
+    if owner is None or owner.kernel is None:
+        raise RuntimeError("TileLang KDA verify rejected the test layer's layout")
+    return layer
+
+
 def _make_context(seed=0):
-    layer = _make_layer(seed=seed)
+    layer = _bind_fused_verify(_make_layer(seed=seed))
     context = KDARecoverSSMCommitContext.create(
         [layer], spec_query_len=SPEC_QUERY_LEN, max_num_reqs=MAX_REQS
     )
@@ -600,6 +631,8 @@ def test_batch_threshold_boundary_is_inclusive():
     layer_ref = _make_layer(
         seed=500, num_records=threshold + 1, num_blocks=threshold + 1
     )
+    _bind_fused_verify(layer)
+    _bind_fused_verify(layer_ref)
     for batch_size, expect_pending in ((threshold, True), (threshold - 1, False)):
         # The shared MAX_REQS-sized contexts cannot hold the threshold; the
         # boundary needs a context allocated for it. Both iterations reuse

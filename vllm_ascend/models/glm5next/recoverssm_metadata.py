@@ -93,6 +93,9 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
         departed request and is dropped; continuous decodes never prefill, so
         a merely starved request keeps its pending count.
         """
+        commit = metadata.recoverssm_commit
+        if commit is None:
+            return
         context = self._get_recoverssm_context()
         if m.is_prefilling is not None and bool(m.is_prefilling.any()):
             # A rebuilt state keeps its checkpoint slot, so the accounting is
@@ -107,8 +110,9 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
             prefill_rows = m.is_prefilling.nonzero(as_tuple=True)[0]
             state_slots = state_table[prefill_rows.to(state_table.device), 0]
             context.clear_request_slots(state_slots)
-        commit = metadata.recoverssm_commit
-        if commit is None:
+        # The Triton verifier ignores a staged plan, so a step may only defer
+        # when every layer's fused verify will fold it.
+        if not context.fused_verify_ready:
             return
         eager = self._eager_boundary_mask(m, metadata, num_decode_draft_tokens_cpu)
         context.stage_replay(

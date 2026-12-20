@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Device-time A/B of the TileLang and Triton KDA RecoverSSM Verify.
 
-Mirrors ``bench_kda_fused_replay_vs_immediate.py``: sustained steps settle the
-card before timing, both paths run an order-balanced mirror of the same case,
-and durations come from ``torch.npu.Event`` on the device stream. Host launch
-overhead stays out of the number, like the profiler's ``kernel_details.csv``.
+Sustained steps settle the card before timing, both paths run an
+order-balanced mirror of the same case, and durations come from
+``torch.npu.Event`` on the device stream. Host launch overhead stays out of
+the number, like the profiler's ``kernel_details.csv``.
 
 The TileLang path covers both the stock Verify and the fused-replay variant
 (the replay case stages a pending record through the commit context). The
