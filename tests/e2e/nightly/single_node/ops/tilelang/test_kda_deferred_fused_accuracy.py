@@ -189,35 +189,34 @@ def test_random_fused_deferred_accuracy(window, index, worker_workspace):
     fused = bench.build_case(shape, "full", "tilelang", layers, True, "auto", seed, scale, warm_replay_only=True)
     committed = []
     try:
-        with bench._defer_all_batches():
-            for step in range(STEPS):
-                values = torch.tensor(counts[step], dtype=torch.int32, device="npu")
-                immediate.counts.copy_(values)
-                fused.counts.copy_(values)
-                immediate.step(stage_sync=True)
-                fused.step(stage_sync=True)
-                torch.npu.synchronize()
-                if step and any(counts[step - 1]):
-                    # The plan this stage consumed carries the previous step's
-                    # deferred counts; a plan the gate already used would
-                    # silently measure the unfold path alone.
-                    staged = fused.context.replay_lens[:batch]
-                    assert bool((staged > 0).any().item()), f"{label}: the deferred gate staged no fold"
+        for step in range(STEPS):
+            values = torch.tensor(counts[step], dtype=torch.int32, device="npu")
+            immediate.counts.copy_(values)
+            fused.counts.copy_(values)
+            immediate.step(stage_sync=True)
+            fused.step(stage_sync=True)
+            torch.npu.synchronize()
+            if step and any(counts[step - 1]):
+                # The plan this stage consumed carries the previous step's
+                # deferred counts; a plan the gate already used would
+                # silently measure the unfold path alone.
+                staged = fused.context.deferred_replay.lens[:batch]
+                assert bool((staged > 0).any().item()), f"{label}: the deferred gate staged no fold"
+            for layer in range(layers):
+                context = f"{label} step {step} layer {layer}"
+                for name in ("out", "correction"):
+                    _assert_close(_tensor(fused, layer, name), _tensor(immediate, layer, name), name, context)
+            committed.append(
+                [_tensor(immediate, layer, "state").detach().float().cpu().clone() for layer in range(layers)]
+            )
+            if step:
+                # Step k's verify folds step k-1's deferred records, so the
+                # deferred checkpoint matches the immediate one a step late.
                 for layer in range(layers):
-                    context = f"{label} step {step} layer {layer}"
-                    for name in ("out", "correction"):
-                        _assert_close(_tensor(fused, layer, name), _tensor(immediate, layer, name), name, context)
-                committed.append(
-                    [_tensor(immediate, layer, "state").detach().float().cpu().clone() for layer in range(layers)]
-                )
-                if step:
-                    # Step k's verify folds step k-1's deferred records, so the
-                    # deferred checkpoint matches the immediate one a step late.
-                    for layer in range(layers):
-                        context = f"{label} state step {step} layer {layer}"
-                        _assert_close(_tensor(fused, layer, "state"), committed[step - 1][layer], "state", context)
+                    context = f"{label} state step {step} layer {layer}"
+                    _assert_close(_tensor(fused, layer, "state"), committed[step - 1][layer], "state", context)
     finally:
-        recoverssm_module._deferred_replay_contexts.clear()
+        recoverssm_module._commit_contexts.clear()
         del immediate, fused
         gc.collect()
         if index % 20 == 19:

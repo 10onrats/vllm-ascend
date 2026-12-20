@@ -60,12 +60,13 @@ def test_mixed_projection_strided_beta_uses_fallback(case, monkeypatch):
 def test_staged_replay_is_sliced_to_the_batch_and_never_falls_back(case, monkeypatch):
     owner, values = case
     # The context sizes its plan for the request capacity, not this step's batch.
-    plan = SimpleNamespace(
-        replay_staged=True,
-        replay_rows=torch.arange(8, dtype=torch.int32),
-        replay_lens=torch.ones(8, dtype=torch.int32),
+    replay = SimpleNamespace(
+        staged=True,
+        rows=torch.arange(8, dtype=torch.int32),
+        lens=torch.ones(8, dtype=torch.int32),
     )
-    monkeypatch.setattr(verify, "_find_replay_context", lambda _state: plan)
+    context = SimpleNamespace(deferred_replay=replay)
+    monkeypatch.setattr(verify.KDARecoverSSMCommitContext, "find_for_checkpoint", lambda _state: context)
     launch = Mock(return_value=values["out"])
     fallback = Mock(side_effect=AssertionError("A staged replay must not fall back"))
     monkeypatch.setattr(verify, "_launch_kda_recoverssm_verify", launch)

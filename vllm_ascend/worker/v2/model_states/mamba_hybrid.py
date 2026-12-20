@@ -164,13 +164,16 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         req_index = self._kda_request_slots.get(req_id)
         if req_index is None:
             return
-        context = self._kda_replay_context()
+        context = self._kda_commit_context()
         if context is None:
             return
+        replay = context.deferred_replay
+        if replay is None:
+            return
         request_indices = torch.tensor([req_index], dtype=torch.int32, device=self.device)
-        context.fold_pending_departure(request_indices)
+        replay.fold_departure(request_indices)
 
-    def _kda_replay_context(self) -> "KDARecoverSSMCommitContext | None":
+    def _kda_commit_context(self) -> "KDARecoverSSMCommitContext | None":
         kv_cache_config = getattr(self, "kv_cache_config", None)
         if kv_cache_config is None:
             return None

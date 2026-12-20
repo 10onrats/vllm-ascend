@@ -191,11 +191,12 @@ class Case:
             recoverssm_module.HAS_TILELANG = saved
 
     def stage(self) -> None:
-        if self.defer and self.label == "tilelang":
+        replay = self.context.deferred_replay
+        if self.defer and self.label == "tilelang" and replay is not None:
             # Identity slots, exactly what a pure speculative decode step
             # stages; the counts the previous commit deferred are the replay
             # lens the verify wrapper injects below.
-            self.context.stage_replay(self.indices.shape[0], None, self.indices, None)
+            replay.stage(self.indices.shape[0], None, self.indices, None)
 
     def step(self, stage_sync: bool = False) -> None:
         """One engine step (warmup only): stage, verify, then commit.
@@ -517,22 +518,6 @@ def _medians(records: list) -> tuple:
     )
 
 
-@contextlib.contextmanager
-def _defer_all_batches():
-    """Force the deferred gate regardless of batch size.
-
-    The engine defers only from _DEFERRED_REPLAY_BATCH_THRESHOLD up; this
-    bench stages the plan explicitly on every step, so the gate must accept
-    it at every batch for the deferred side to measure the fused path.
-    """
-    saved = recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD
-    recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD = 0
-    try:
-        yield
-    finally:
-        recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD = saved
-
-
 @torch.inference_mode()
 def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
     wanted = args.only.split(",") if args.only else ["immediate", "tilelang"]
@@ -548,63 +533,63 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
         )
         for label in wanted
     )
-    with _defer_all_batches():
-        for case in cases:
-            # Sustained real steps settle the frequency governor and put the
-            # deferred path in steady state (its pending counts equal counts).
-            deadline = time.perf_counter() + args.settle
-            steps = 0
-            while steps < 1 or time.perf_counter() < deadline:
-                case.step(stage_sync=not args.no_sync_steps)
-                steps += 1
-            torch.npu.synchronize()
-            bad = []
-            for layer, output in enumerate(case.outputs):
-                finite = torch.isfinite(output)
-                if not bool(finite.all().item()):
-                    values = output[~finite].flatten()
-                    bad_index = torch.nonzero(~finite)
-                    tokens = sorted({int(index[1]) for index in bad_index})
-                    heads = sorted({int(index[2]) for index in bad_index})
-                    bad.append(
-                        (
-                            layer,
-                            int(values.numel()),
-                            bool(torch.isnan(values).any().item()),
-                            bool(torch.isinf(values).any().item()),
-                            values[:4].tolist(),
-                            bad_index[:4].tolist(),
-                            tokens,
-                            heads,
-                        )
+    for case in cases:
+        # Sustained real steps settle the frequency governor and put the
+        # deferred path in steady state (its pending counts equal counts).
+        deadline = time.perf_counter() + args.settle
+        steps = 0
+        while steps < 1 or time.perf_counter() < deadline:
+            case.step(stage_sync=not args.no_sync_steps)
+            steps += 1
+        torch.npu.synchronize()
+        bad = []
+        for layer, output in enumerate(case.outputs):
+            finite = torch.isfinite(output)
+            if not bool(finite.all().item()):
+                values = output[~finite].flatten()
+                bad_index = torch.nonzero(~finite)
+                tokens = sorted({int(index[1]) for index in bad_index})
+                heads = sorted({int(index[2]) for index in bad_index})
+                bad.append(
+                    (
+                        layer,
+                        int(values.numel()),
+                        bool(torch.isnan(values).any().item()),
+                        bool(torch.isinf(values).any().item()),
+                        values[:4].tolist(),
+                        bad_index[:4].tolist(),
+                        tokens,
+                        heads,
                     )
-            if bad:
-                context = case.context
-                lens = context.replay_lens[: case.indices.shape[0]].tolist()
-                rows = context.replay_rows[: case.indices.shape[0]].tolist()
-                raise RuntimeError(
-                    f"non-finite verify output for {shape} {pattern} ({case.label}):"
-                    f" {bad[:4]} replay_lens={lens[:8]} replay_rows={rows[:8]}"
                 )
-        for case in cases:
-            if case.defer and case.label == "tilelang":
-                case.snapshot_plan()
-                # The measured executions restore the plan and stage it before
-                # every verify. Prove that this yields a pending fold: a plan
-                # the gate already consumed would silently measure the verify
-                # without its fold and understate the fused path.
-                case.arm_replay()
-                case.stage()
-                torch.npu.synchronize()
-                staged = case.context.replay_lens[: case.indices.shape[0]]
-                expects_fold = bool((case.counts > 0).any().item())
-                if expects_fold and not bool((staged > 0).any().item()):
-                    raise RuntimeError(
-                        f"deferred plan for {shape} {pattern} staged no pending fold"
-                        f" (replay_lens={staged.tolist()[:8]}); the fused path would not be measured"
-                    )
-                case.commit()
-                torch.npu.synchronize()
+        if bad:
+            replay = getattr(case.context, "deferred_replay", None)
+            lens = replay.lens[: case.indices.shape[0]].tolist() if replay is not None else []
+            rows = replay.rows[: case.indices.shape[0]].tolist() if replay is not None else []
+            raise RuntimeError(
+                f"non-finite verify output for {shape} {pattern} ({case.label}):"
+                f" {bad[:4]} replay_lens={lens[:8]} replay_rows={rows[:8]}"
+            )
+    for case in cases:
+        if case.defer and case.label == "tilelang":
+            replay = case.context.deferred_replay
+            case.snapshot_plan()
+            # The measured executions restore the plan and stage it before
+            # every verify. Prove that this yields a pending fold: a plan
+            # the gate already consumed would silently measure the verify
+            # without its fold and understate the fused path.
+            case.arm_replay()
+            case.stage()
+            torch.npu.synchronize()
+            staged = replay.lens[: case.indices.shape[0]]
+            expects_fold = bool((case.counts > 0).any().item())
+            if expects_fold and not bool((staged > 0).any().item()):
+                raise RuntimeError(
+                    f"deferred plan for {shape} {pattern} staged no pending fold"
+                    f" (replay_lens={staged.tolist()[:8]}); the fused path would not be measured"
+                )
+            case.commit()
+            torch.npu.synchronize()
 
     def queue_execution(case: Case) -> None:
         case.reset_state()
@@ -626,7 +611,6 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
     by_label = {case.label: case for case in cases}
     known = _trace_csvs(TRACE_ROOT)
     with (
-        _defer_all_batches(),
         profile(
             activities=[ProfilerActivity.NPU],
             on_trace_ready=tensorboard_trace_handler(TRACE_ROOT),
@@ -641,7 +625,7 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
     records = _assign_rows(rows, sequence)
     # Context creation registers them; drop the references so a scan's
     # cases free their caches instead of leaking through the registry.
-    recoverssm_module._deferred_replay_contexts.clear()
+    recoverssm_module._commit_contexts.clear()
     del cases
     gc.collect()
     torch.npu.empty_cache()

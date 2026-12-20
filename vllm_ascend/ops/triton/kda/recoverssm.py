@@ -34,21 +34,9 @@ RECOVERSSM_VALUE_TILE = 64
 RECOVERSSM_VALUE_TILE_LARGE = 128
 RECOVERSSM_LARGE_TILE_MIN_PROGRAMS = 96
 
-# Deferred-replay batch threshold, tuned in place: at or above it the commit
-# defers each row's accepted tokens into the next verify's in-kernel fold.
-_DEFERRED_REPLAY_BATCH_THRESHOLD = 32
-
-# The reverse replay map stores record slots, where 0 is valid. NULL_BLOCK_ID
-# cannot be its empty marker: upstream defines it as 0 for the state caches.
-_NO_REPLAY_SLOT = -1
-
-# A request with no pending departure fold. NULL_BLOCK_ID is 0 upstream and
-# may be a real checkpoint slot, so it cannot mark "no state" here.
-_NO_PENDING_STATE = -1
-
-
-# Live deferral contexts; the verify wrapper looks its staged plan up here.
-_deferred_replay_contexts: list["KDARecoverSSMCommitContext"] = []
+# Live commit contexts. The fused verify finds a step's deferral plan by
+# looking its context up through the checkpoint a layer passes it.
+_commit_contexts: list["KDARecoverSSMCommitContext"] = []
 
 
 def _layer_ref(layer: Any) -> Any:
@@ -60,16 +48,6 @@ def _layer_ref(layer: Any) -> Any:
         return weakref.ref(layer)
     except TypeError:
         return layer
-
-
-def _find_replay_context(
-    checkpoint_state: torch.Tensor,
-) -> "KDARecoverSSMCommitContext | None":
-    """The context whose layers own ``checkpoint_state``, if any."""
-    for context in _deferred_replay_contexts:
-        if any(checkpoint_state is checkpoint for checkpoint in context.checkpoints):
-            return context
-    return None
 
 
 @triton.jit
@@ -816,26 +794,13 @@ class KDARecoverSSMCommitContext:
     # dropped instead of pinning their retired device tensors. Each entry is a
     # weakref, or the layer itself when it cannot be weakly referenced.
     layer_refs: tuple[Any, ...]
-    # Fused-replay deferral state, staged in place: ``replay_pending`` holds
-    # each record slot's accepted count awaiting the next verify's fold; the
-    # owner check drops counts a departed request left on a reused slot.
-    replay_pending: torch.Tensor
-    replay_owner: torch.Tensor
-    # Reverse map keyed by checkpoint slot: the record slot that holds the
-    # pending count, so a request that changes batch row still finds it.
-    replay_owner_slot: torch.Tensor
-    # Checkpoint slot of each request's most recent deferred commit, so a
-    # departing request's pending fold can be flushed before its checkpoint
-    # is recycled. Keyed by request index.
-    replay_request_states: torch.Tensor
-    replay_rows: torch.Tensor
-    replay_lens: torch.Tensor
-    replay_eager: torch.Tensor
-    replay_row_ids: torch.Tensor
-    # True while this step's builder staged a plan.
-    replay_staged: bool = False
     # TileLang commit backend, prepared lazily on the first non-aligned step.
     tilelang_commit: Any | None = None
+    # The TileLang fused verify's deferral plan, or None without TileLang.
+    # ``commit`` applies a staged plan through two generic hooks: the plan
+    # books and masks the deferred rows, and the records it routed are read
+    # back from their rows.
+    deferred_replay: Any | None = None
 
     def is_bound_to(self, layers: Sequence[Any]) -> bool:
         """Detect cache or scratch-buffer replacement between worker bindings."""
@@ -854,28 +819,19 @@ class KDARecoverSSMCommitContext:
                 return False
         return True
 
-    @property
-    def fused_verify_ready(self) -> bool:
-        """Whether every bound layer's TileLang fused verify can fold a replay.
-
-        Only that kernel routes records to the staged rows and folds the
-        pending lens. A model or layout without it must run the stock
-        pipeline unstaged, so the metadata builder skips ``stage_replay``.
-        """
-        if not (HAS_TILELANG and is_950()):
-            return False
-        from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import VERIFY_OWNER_ATTRIBUTE
-
-        return all(
-            getattr(getattr(correction, VERIFY_OWNER_ATTRIBUTE, None), "kernel", None) is not None
-            for correction in self.correction_caches
-        )
+    @classmethod
+    def find_for_checkpoint(cls, checkpoint_state: torch.Tensor) -> "KDARecoverSSMCommitContext | None":
+        """The live context whose layers own ``checkpoint_state``, if any."""
+        for context in _commit_contexts:
+            if any(checkpoint_state is checkpoint for checkpoint in context.checkpoints):
+                return context
+        return None
 
     @classmethod
     def find_for_layers(cls, layers: Sequence[Any]) -> "KDARecoverSSMCommitContext | None":
         """The live context whose bound layers are a subset of ``layers``."""
         candidates = {id(layer) for layer in layers}
-        for context in _deferred_replay_contexts:
+        for context in _commit_contexts:
             bound = [context._deref(ref) for ref in context.layer_refs]
             if bound and all(id(layer) in candidates for layer in bound):
                 return context
@@ -1021,23 +977,6 @@ class KDARecoverSSMCommitContext:
         decay_base_addrs = _base_addrs(decay_caches)
         normalized_key_base_addrs = _base_addrs(normalized_key_caches)
 
-        replay_buffers = dict(
-            replay_pending=torch.zeros(max_num_reqs, dtype=torch.int32, device=device),
-            replay_owner=torch.full((max_num_reqs,), NULL_BLOCK_ID, dtype=torch.int32, device=device),
-            # Keyed by checkpoint slot, whose range is the mamba page count,
-            # not the request capacity.
-            replay_owner_slot=torch.full(
-                (state_ref.shape[0],), _NO_REPLAY_SLOT, dtype=torch.int32, device=device
-            ),
-            replay_request_states=torch.full(
-                (max_num_reqs,), _NO_PENDING_STATE, dtype=torch.int32, device=device
-            ),
-            replay_rows=torch.arange(max_num_reqs, dtype=torch.int32, device=device),
-            replay_lens=torch.zeros(max_num_reqs, dtype=torch.int32, device=device),
-            replay_eager=torch.zeros(max_num_reqs, dtype=torch.int32, device=device),
-            replay_row_ids=torch.arange(max_num_reqs, dtype=torch.int32, device=device),
-        )
-
         context = cls(
             decay_caches=decay_caches,
             decay_base_addrs=decay_base_addrs,
@@ -1076,131 +1015,33 @@ class KDARecoverSSMCommitContext:
             ),
             cache_bindings=tuple(tuple(layer.kv_cache) for layer in layers),
             layer_refs=tuple(_layer_ref(layer) for layer in layers),
-            **replay_buffers,
         )
+        if HAS_TILELANG:
+            # The fused verify owns the deferral plan; the context only applies it.
+            from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import KDADeferredReplay
+
+            context.deferred_replay = KDADeferredReplay(context)
         # A context rebuilt for the same layer objects supersedes the previous
         # one whether or not its caches were replaced; a context whose layers
         # are gone is dropped too.
         layers_seq = list(layers)
         new_refs = tuple(_layer_ref(layer) for layer in layers_seq)
-        _deferred_replay_contexts[:] = [
-            context
-            for context in _deferred_replay_contexts
-            if not context.superseded_by(new_refs)
+        _commit_contexts[:] = [
+            context for context in _commit_contexts if not context.superseded_by(new_refs)
         ]
-        _deferred_replay_contexts.append(context)
+        _commit_contexts.append(context)
         return context
 
-    def stage_replay(
-        self,
-        num_spec_decodes: int,
-        request_indices: torch.Tensor | None,
-        state_indices: torch.Tensor,
-        eager: torch.Tensor | None,
-    ) -> None:
-        """Stage the record slots and replay lens the next verify reads.
-
-        Args:
-            num_spec_decodes: this step's speculative rows.
-            request_indices: each spec row's request index, used as its record
-                slot when it has no pending replay; None on pure speculative
-                steps (batch rows are the slots).
-            state_indices: each spec row's checkpoint slot; a pending count
-                only replays while the same slot still owns it.
-            eager: per row (1: fold now, e.g. near a mamba block boundary;
-                0: may defer), or None.
-        """
-        if request_indices is None:
-            request_indices = self.replay_row_ids
-        self.replay_rows.fill_(-1)
-        self.replay_lens.zero_()
-        if num_spec_decodes > 0:
-            states = state_indices[:num_spec_decodes].to(torch.int64)
-            # The pending count lives on the record slot that wrote it. A
-            # request that moved to another batch row still owns the same
-            # checkpoint slot, so the reverse map finds that record slot
-            # wherever the row sits now.
-            slots = self.replay_owner_slot[states].to(torch.int64)
-            valid = slots != _NO_REPLAY_SLOT
-            safe_slots = slots.clamp(min=0)
-            owner_ok = valid & (self.replay_owner[safe_slots].to(torch.int64) == states)
-            # Rows without a pending replay keep writing records to their own
-            # slot; -1 would address the record buffers out of bounds.
-            fallback = request_indices[:num_spec_decodes].to(torch.int64)
-            self.replay_rows[:num_spec_decodes] = torch.where(owner_ok, safe_slots, fallback).to(torch.int32)
-            self.replay_lens[:num_spec_decodes] = torch.where(
-                owner_ok, self.replay_pending[safe_slots], torch.zeros_like(self.replay_lens[:num_spec_decodes])
-            )
-            # Consumed by this step's verify, so no later commit folds them twice.
-            self.replay_pending[safe_slots[owner_ok]] = 0
-            self.replay_owner_slot[states] = _NO_REPLAY_SLOT
-        self.replay_eager.zero_()
-        if eager is not None:
-            self.replay_eager[:num_spec_decodes].copy_(eager, non_blocking=True)
-        self.replay_staged = True
-
-    def clear_request_slots(self, state_indices: torch.Tensor) -> None:
-        """Reset the deferred-replay accounting of checkpoints that prefill
-        again (a newcomer, resume or recompute): the departed owner's pending
-        count must never fold into the fresh state's first verify.
-
-        Keyed by checkpoint slot, because a rebuilt state keeps its slot
-        while the request that owned the pending count may be gone.
-        """
-        states = state_indices.to(torch.int64).clamp(min=0)
-        record_slots = self.replay_owner_slot[states].to(torch.int64)
-        valid = record_slots != _NO_REPLAY_SLOT
-        safe_slots = record_slots.clamp(min=0)
-        self.replay_pending[safe_slots[valid]] = 0
-        self.replay_owner[safe_slots[valid]] = NULL_BLOCK_ID
-        self.replay_owner_slot[states] = _NO_REPLAY_SLOT
-
-    def fold_pending_departure(self, request_indices: torch.Tensor) -> None:
-        """Fold the pending tokens of requests leaving the runner.
-
-        A deferred step leaves its accepted tokens in the verify records, to
-        be folded by the request's next verify. A request that finishes or is
-        preempted before that verify would lose them: its checkpoint may be
-        recycled or handed to another runner without ever passing through the
-        fused replay again. Fold them now, against the checkpoint the request
-        owns at departure, exactly as the next verify would have.
-        """
-        # The pending count lives on the record slot that wrote it. A request
-        # that moved to another batch row still owns the same checkpoint slot,
-        # so the reverse map finds that record slot wherever the row sits now.
-        requests = request_indices.to(torch.int64).clamp(min=0)
-        states = self.replay_request_states[requests]
-        live = states >= 0
-        slots = self.replay_owner_slot[states.clamp(min=0)]
-        owner_ok = live & (slots >= 0) & (self.replay_owner[slots.clamp(min=0)] == states)
-        safe_slots = slots.clamp(min=0)
-        pending = torch.where(
-            owner_ok, self.replay_pending[safe_slots], torch.zeros_like(self.replay_pending[safe_slots])
-        )
-        self._fold_pending_rows(states.clamp(min=0), safe_slots, pending)
-        self.replay_pending[safe_slots] = torch.where(
-            owner_ok, torch.zeros_like(self.replay_pending[safe_slots]), self.replay_pending[safe_slots]
-        )
-        self.replay_owner[safe_slots] = torch.where(
-            owner_ok,
-            torch.full_like(safe_slots, NULL_BLOCK_ID, dtype=self.replay_owner.dtype),
-            self.replay_owner[safe_slots],
-        )
-        self.replay_owner_slot[states.clamp(min=0)] = torch.where(
-            live, _NO_REPLAY_SLOT, self.replay_owner_slot[states.clamp(min=0)]
-        )
-        self.replay_request_states[requests] = _NO_PENDING_STATE
-
-    def _fold_pending_rows(
+    def fold_rows(
         self,
         states: torch.Tensor,
         record_slots: torch.Tensor,
         pending: torch.Tensor,
     ) -> None:
         """Fold ``pending`` tokens from ``record_slots`` into ``states`` with
-        the ordinary commit kernels; the plan buffers are sized for the
-        largest step, so the departing rows borrow them.
-        """
+        the ordinary commit kernels, reading each row's records from the
+        routed slot instead of the batch row. The plan buffers are sized for
+        the largest step, so a departing request borrows them."""
         states = states.to(torch.int32)
         record_slots = record_slots.to(torch.int32)
         pending = pending.to(torch.int32)
@@ -1296,60 +1137,19 @@ class KDARecoverSSMCommitContext:
             **ordinary_options,
         )
 
-    def _gate_deferred_commit(
+    def _launch_tilelang_commit(
         self,
         batch: int,
-        request_indices: torch.Tensor | None,
         state_indices: torch.Tensor,
-        align_mode: bool,
-    ) -> None:
-        """Route the step's accepted tokens to the pending replay and mask the
-        deferred rows' fold (after the convolution consumed the ungated lens).
-
-        A deferred→immediate flip needs no special case: the next verify still
-        folds the pending lens, then its commit folds its own.
-        """
-        if request_indices is None:
-            request_indices = self.replay_row_ids
-        # Eager rows (near a mamba block boundary) keep the commit path: the
-        # fused replay's in-place writes miss the boundary snapshots.
-        deferred = self.replay_eager[:batch] == 0
-        # The verify wrote this step's records to the staged rows, so the
-        # pending count is keyed by that row: a request that replays an older
-        # record slot keeps writing there, not to its own request slot.
-        if self.replay_staged:
-            slots = self.replay_rows[:batch].to(torch.int64)
-        else:
-            slots = request_indices[:batch].to(torch.int64)
-        states = state_indices[:batch].to(torch.int64)
-        requests = request_indices[:batch].to(torch.int64)
-        self.replay_request_states[requests] = torch.where(
-            deferred,
-            states.to(torch.int32),
-            torch.full_like(states, _NO_PENDING_STATE, dtype=torch.int32),
-        )
-
-        self.replay_pending[slots] = torch.where(
-            deferred, self.commit_lens[:batch], torch.zeros_like(self.commit_lens[:batch])
-        )
-        self.replay_owner[slots] = state_indices[:batch]
-        self.replay_owner_slot[states] = torch.where(
-            deferred,
-            slots.to(torch.int32),
-            torch.full_like(slots.to(torch.int32), _NO_REPLAY_SLOT),
-        )
-        if align_mode:
-            self.state_commit_lens[:batch].masked_fill_(deferred, 0)
-            self.boundary_commit_lens[:batch].masked_fill_(deferred, 0)
-        else:
-            self.commit_lens[:batch].masked_fill_(deferred, 0)
-
-    def _launch_tilelang_commit(self, batch: int, state_indices: torch.Tensor) -> bool:
+        record_rows: torch.Tensor | None,
+    ) -> bool:
         """Fold this step's accepted tokens with the TileLang commit kernel.
 
         Returns False when the layout is unsupported so the caller keeps the
         Triton commit. One launch per layer, mirroring the verify kernel's
         interface: tensors are passed directly, no pointer tables.
+        ``record_rows`` selects each row's record slot; None reads each row
+        from its own slot.
         """
         if batch == 0 or self.spec_query_len > 8 or len(self.checkpoints) == 0:
             return False
@@ -1373,10 +1173,10 @@ class KDARecoverSSMCommitContext:
         plan_buffer = tilelang_commit["plan_buffer"]
         plan_buffer[0, :batch].copy_(self.commit_lens[:batch])
         plan_buffer[1, :batch].copy_(self.final_state_indices[:batch])
-        if self.replay_staged:
-            plan_buffer[2, :batch].copy_(self.replay_rows[:batch])
-        else:
+        if record_rows is None:
             plan_buffer[2, :batch].copy_(tilelang_commit["record_arange"][:batch])
+        else:
+            plan_buffer[2, :batch].copy_(record_rows[:batch])
         state_ref = self.checkpoints[0]
         pages, heads = state_ref.shape[0], state_ref.shape[1]
         row_stride = state_ref.stride(0) // 128
@@ -1526,8 +1326,12 @@ class KDARecoverSSMCommitContext:
             mamba_block_size=mamba_block_size,
         )
         align_mode = block_table is not None
-        # Unstaged steps always take the stock path.
-        deferred_mode = self.replay_staged and batch >= _DEFERRED_REPLAY_BATCH_THRESHOLD
+        # A plan the builder staged for this step defers its rows, and the
+        # verify wrote their records to the rows it routed; the commit reads
+        # them from there. Unstaged steps always take the stock path.
+        replay = self.deferred_replay
+        staged = replay is not None and replay.staged
+        record_rows = replay.rows[:batch] if staged else None
         compact_conv_state(
             self.conv_states[0],
             self.conv_state_base_addrs,
@@ -1545,10 +1349,15 @@ class KDARecoverSSMCommitContext:
             null_block_id=NULL_BLOCK_ID,
         )
         # After the convolution consumed the ungated lens.
-        if deferred_mode:
-            self._gate_deferred_commit(batch, request_indices, state_indices, align_mode)
-        if not align_mode and HAS_TILELANG and is_950() and self._launch_tilelang_commit(batch, state_indices):
-            self.replay_staged = False
+        if staged and batch > 0:
+            replay.gate_commit(batch, request_indices, state_indices, align_mode)
+        if (
+            not align_mode
+            and HAS_TILELANG
+            and is_950()
+            and self._launch_tilelang_commit(batch, state_indices, record_rows)
+        ):
+            replay.staged = False
             return
 
         num_layers = len(self.checkpoints)
@@ -1610,8 +1419,6 @@ class KDARecoverSSMCommitContext:
             ordinary_options = {"batch": batch}
             ordinary_meta = {**commit_meta, "num_stages": 1}
         fold_lens = self.state_commit_lens if align_mode else self.commit_lens
-        # The fold reads the rows the verify wrote (staged slots, or batch rows).
-        record_rows = self.replay_rows if self.replay_staged else None
         _commit_kda_state_kernel[grid](
             *commit_prefix_args,
             fold_lens,
@@ -1642,7 +1449,8 @@ class KDARecoverSSMCommitContext:
                 HAS_RECORD_ROWS=record_rows is not None,
                 **ordinary_options,
             )
-        self.replay_staged = False
+        if staged:
+            replay.staged = False
 
 
 __all__ = [

@@ -80,10 +80,11 @@ def test_remove_request_folds_pending_before_super(monkeypatch):
     state.recoverssm = object()
     state.device = torch.device("cpu")
     state._kda_request_slots = {"req": 3}
-    context = SimpleNamespace(fold_pending_departure=Mock())
+    replay = SimpleNamespace(fold_departure=Mock())
+    context = SimpleNamespace(deferred_replay=replay)
     monkeypatch.setattr(
         AscendMambaHybridModelState,
-        "_kda_replay_context",
+        "_kda_commit_context",
         lambda self: context,
     )
     super_called = []
@@ -95,9 +96,9 @@ def test_remove_request_folds_pending_before_super(monkeypatch):
 
     state.remove_request("req")
 
-    context.fold_pending_departure.assert_called_once()
+    replay.fold_departure.assert_called_once()
     torch.testing.assert_close(
-        context.fold_pending_departure.call_args.args[0],
+        replay.fold_departure.call_args.args[0],
         torch.tensor([3], dtype=torch.int32),
     )
     assert super_called == ["req"]

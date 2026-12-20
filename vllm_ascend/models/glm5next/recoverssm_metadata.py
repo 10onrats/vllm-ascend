@@ -97,6 +97,9 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
         if commit is None:
             return
         context = self._get_recoverssm_context()
+        replay = context.deferred_replay
+        if replay is None:
+            return
         if m.is_prefilling is not None and bool(m.is_prefilling.any()):
             # A rebuilt state keeps its checkpoint slot, so the accounting is
             # cleared by that slot: the request that left the pending count
@@ -109,13 +112,13 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
                 raise ValueError("KDA RecoverSSM deferral needs the block table to clear prefilling checkpoints")
             prefill_rows = m.is_prefilling.nonzero(as_tuple=True)[0]
             state_slots = state_table[prefill_rows.to(state_table.device), 0]
-            context.clear_request_slots(state_slots)
-        # The Triton verifier ignores a staged plan, so a step may only defer
-        # when every layer's fused verify will fold it.
-        if not context.fused_verify_ready:
+            replay.clear_request_slots(state_slots)
+        # Only the fused verify folds a staged plan, so a step may only defer
+        # when every layer's fused verify will run.
+        if not replay.ready:
             return
         eager = self._eager_boundary_mask(m, metadata, num_decode_draft_tokens_cpu)
-        context.stage_replay(
+        replay.stage(
             metadata.num_spec_decodes,
             commit.request_indices,
             commit.state_indices[:, 0],

@@ -70,7 +70,7 @@ def run(args):
             case.step(stage_sync=True)
             dumps.append({"counts": counts, "layers": _snapshot(case)})
     torch.save({"label": args.label, "steps": dumps}, args.save)
-    replay = case.context.replay_lens[: case.indices.shape[0]].tolist()
+    replay = case.context.deferred_replay.lens[: case.indices.shape[0]].tolist()
     print(f"saved {len(dumps)} steps to {args.save}; last replay_lens={replay}")
     bench.reset_workspace_manager()
 
