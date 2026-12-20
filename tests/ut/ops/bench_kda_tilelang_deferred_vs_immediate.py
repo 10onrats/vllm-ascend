@@ -401,8 +401,14 @@ def skipped_kernels(module, names):
 
 
 def _trace_csvs(root: str) -> set[str]:
+    # Profiler directories are named <host>_<pid>_<time>_ascend_pt. Only this
+    # process's directories count: a concurrent bench in the same checkout
+    # would otherwise feed its kernels into this run's execution count.
+    own = f"_{os.getpid()}_"
     found = set()
     for dirpath, _, names in os.walk(root):
+        if own not in os.path.relpath(dirpath, root).split(os.sep)[0]:
+            continue
         for name in names:
             if name in TRACE_CSVS:
                 found.add(os.path.join(dirpath, name))
