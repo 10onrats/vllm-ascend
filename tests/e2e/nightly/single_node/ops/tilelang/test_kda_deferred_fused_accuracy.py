@@ -2,13 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Randomized accuracy check of the fused TileLang KDA deferred verify.
 
-200 cases sweep batch (1 to 512), layers (1 to 23) and the per-rank head
-counts Kimi and GLM serve under TP 1/2/4/8, plus per-step acceptance counts
-and the numerical range of every input, while staying inside the operator's
-supported layout: square 128x128 heads, window 4 (window 8 does not fit the
-fused kernel's UB budget), bf16 activations, fp32 checkpoint and record
-caches, decay in [0, 1) and the bounded-gate serving ranges the framework
-feeds the kernel.
+200 cases at the default window of 4 sweep batch (1 to 512), layers (1 to 23)
+and the per-rank head counts Kimi and GLM serve under TP 1/2/4/8, plus per-step
+acceptance counts and the numerical range of every input, while staying
+inside the operator's supported layout: square 128x128 heads, window 2 to 8,
+bf16 activations, fp32 checkpoint and record caches, decay in [0, 1) and the
+bounded-gate serving ranges the framework feeds the kernel. Every other
+supported window repeats a 40-case sample of the same sweep, because the
+fold, push and apply loops are specialized on the window.
 
 Every case runs the stock Triton immediate path on identical inputs and
 checks the deferred contract: step k's output sees the state the immediate
@@ -25,7 +26,7 @@ import gc
 import importlib.util
 import os
 import random
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -43,7 +44,8 @@ pytestmark = [
 ]
 
 HEAD_DIM = 128
-WINDOW = 4
+DEFAULT_WINDOW = 4
+WINDOWS = (2, 3, 5, 6, 7, 8)
 STEPS = 3
 BATCHES = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512)
 # Kimi serves 96 heads and GLM 64; the pool is their per-rank counts under
@@ -51,6 +53,7 @@ BATCHES = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512)
 HEAD_COUNTS = (8, 12, 16, 24, 32, 48, 64, 96)
 MAX_LAYERS = 23
 CASES = 200
+WINDOW_CASES = 40
 # Both paths allocate a full state pool, so the budget covers the pair and
 # leaves room for the records, the workspace and the allocator's rounding.
 CASE_BUDGET = 32 << 30
@@ -74,28 +77,28 @@ def _load_bench():
     return module
 
 
-def _layer_bytes(bench, batch: int, heads: int) -> int:
+def _layer_bytes(bench, batch: int, heads: int, window: int) -> int:
     """Mirror build_case's per-layer allocation, including page strides."""
     slots = batch + 2
     page_stride = bench.SERVING_PAGE_STRIDE.get(heads)
     if page_stride is None:
         state = slots * heads * HEAD_DIM * HEAD_DIM * 4
-        conv = slots * 3 * heads * HEAD_DIM * (WINDOW + 2) * 2
+        conv = slots * 3 * heads * HEAD_DIM * (window + 2) * 2
     else:
         state = slots * page_stride * 4
         conv = slots * 2 * page_stride * 2
-    records = slots * heads * WINDOW * HEAD_DIM * (4 + 2 + 2 + 2)
+    records = slots * heads * window * HEAD_DIM * (4 + 2 + 2 + 2)
     # build_case also clones the state and conv into the case's reset snapshot.
     return 2 * (state + conv) + records
 
 
-def _max_layers(bench, batch: int, heads: int) -> int:
-    per_layer = 2 * _layer_bytes(bench, batch, heads)
+def _max_layers(bench, batch: int, heads: int, window: int) -> int:
+    per_layer = 2 * _layer_bytes(bench, batch, heads, window)
     return min(MAX_LAYERS, CASE_BUDGET // per_layer)
 
 
-@lru_cache(maxsize=1)
-def _combos(bench) -> tuple:
+@cache
+def _combos(bench, window: int) -> tuple:
     """Deterministic (batch, heads) pairs that fit the memory budget.
 
     Every batch size keeps a few head counts so the sweep spans the whole
@@ -104,26 +107,35 @@ def _combos(bench) -> tuple:
     rng = random.Random(20261219)
     combos = []
     for batch in BATCHES:
-        feasible = [heads for heads in HEAD_COUNTS if _max_layers(bench, batch, heads) >= 1]
+        feasible = [heads for heads in HEAD_COUNTS if _max_layers(bench, batch, heads, window) >= 1]
         if feasible:
             chosen = rng.sample(feasible, min(HEADS_PER_BATCH, len(feasible)))
             combos.extend((batch, heads) for heads in chosen)
     return tuple(combos)
 
 
-def _case(index: int, bench, combos: tuple):
+def _case(index: int, bench, combos: tuple, window: int):
     """Deterministic parameters for one case, drawn from the supported pools."""
     rng = random.Random(20261219 + index)
     batch, heads = rng.choice(combos)
-    layers = rng.randint(1, _max_layers(bench, batch, heads))
+    layers = rng.randint(1, _max_layers(bench, batch, heads, window))
     scale = rng.uniform(0.5, 2.0)
     seed = rng.randrange(1 << 20)
-    counts = [list(rng.randint(0, WINDOW) for _ in range(batch)) for _ in range(STEPS)]
+    counts = [list(rng.randint(0, window) for _ in range(batch)) for _ in range(STEPS)]
     if not any(counts[0]):
         # Step 1 replays what step 0 deferred, so step 0 must accept something
         # or the case only ever exercises the unfold path.
-        counts[0][0] = WINDOW
+        counts[0][0] = window
     return batch, layers, heads, scale, seed, tuple(tuple(step) for step in counts)
+
+
+def _sweep():
+    """The serving window gets the full sweep; the others share its shape draw."""
+    cases = [pytest.param(DEFAULT_WINDOW, index, id=f"w{DEFAULT_WINDOW}-{index}") for index in range(CASES)]
+    cases.extend(
+        pytest.param(window, index, id=f"w{window}-{index}") for window in WINDOWS for index in range(WINDOW_CASES)
+    )
+    return cases
 
 
 def _tensor(case, layer: int, name: str):
@@ -140,10 +152,7 @@ def _assert_close(actual, expected, name: str, context: str) -> None:
     expected = expected.detach().float().cpu().double()
     if not bool(torch.isfinite(actual).all()):
         bad = torch.nonzero(~torch.isfinite(actual))
-        raise AssertionError(
-            f"{context}: {name} has {bad.shape[0]} non-finite values,"
-            f" first at {bad[:4].tolist()}"
-        )
+        raise AssertionError(f"{context}: {name} has {bad.shape[0]} non-finite values, first at {bad[:4].tolist()}")
     error = (actual - expected).abs()
     ratio = float((error <= atol + rtol * expected.abs()).double().mean())
     worst = float(error.max())
@@ -168,20 +177,16 @@ def worker_workspace():
     torch.set_num_threads(threads)
 
 
-@pytest.mark.parametrize("index", range(CASES))
+@pytest.mark.parametrize("window, index", _sweep())
 @torch.inference_mode()
-def test_random_fused_deferred_accuracy(index, worker_workspace):
+def test_random_fused_deferred_accuracy(window, index, worker_workspace):
     """The fused deferred path must match the immediate path on every case."""
     bench = _load_bench()
-    batch, layers, heads, scale, seed, counts = _case(index, bench, _combos(bench))
-    shape = (batch, layers, heads, HEAD_DIM, HEAD_DIM, WINDOW)
-    label = f"case {index} B={batch} L={layers} H={heads} scale={scale:.2f} seed={seed}"
-    immediate = bench.build_case(
-        shape, "full", "immediate", layers, True, "triton", seed, scale, warm_replay_only=True
-    )
-    fused = bench.build_case(
-        shape, "full", "tilelang", layers, True, "auto", seed, scale, warm_replay_only=True
-    )
+    batch, layers, heads, scale, seed, counts = _case(index, bench, _combos(bench, window), window)
+    shape = (batch, layers, heads, HEAD_DIM, HEAD_DIM, window)
+    label = f"case {index} Q={window} B={batch} L={layers} H={heads} scale={scale:.2f} seed={seed}"
+    immediate = bench.build_case(shape, "full", "immediate", layers, True, "triton", seed, scale, warm_replay_only=True)
+    fused = bench.build_case(shape, "full", "tilelang", layers, True, "auto", seed, scale, warm_replay_only=True)
     committed = []
     try:
         with bench._defer_all_batches():

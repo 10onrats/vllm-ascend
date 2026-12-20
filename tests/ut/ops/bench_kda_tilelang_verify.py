@@ -32,21 +32,20 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if os.path.isdir(os.path.join(_SCRIPT_DIR, "tilelang")):
     sys.path[:] = [entry for entry in sys.path if os.path.abspath(entry or os.getcwd()) != _SCRIPT_DIR]
 
-import torch
-import torch_npu  # noqa: F401
+import torch  # noqa: E402
+import torch_npu  # noqa: E402, F401
+from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager  # noqa: E402
 
-from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
-
-from vllm_ascend.device.device_config import is_950
-from vllm_ascend.ops.tilelang import HAS_TILELANG
-from vllm_ascend.ops.tilelang.kimi import kda_recoverssm as tilelang_verify
-from vllm_ascend.ops.triton.kda import recoverssm as triton_recoverssm
+from vllm_ascend.device.device_config import is_950  # noqa: E402
+from vllm_ascend.ops.tilelang import HAS_TILELANG  # noqa: E402
+from vllm_ascend.ops.tilelang.kimi import kda_recoverssm as tilelang_verify  # noqa: E402
+from vllm_ascend.ops.triton.kda import recoverssm as triton_recoverssm  # noqa: E402
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--heads", type=int, default=96, help="KDA head count")
-    parser.add_argument("--window", type=int, default=4, choices=(4, 8), help="speculative window")
+    parser.add_argument("--window", type=int, default=4, choices=range(2, 9), help="speculative window")
     parser.add_argument("--batch", type=int, default=3, help="requests in the timed case")
     parser.add_argument("--pairs", type=int, default=20, help="order-balanced execution pairs")
     parser.add_argument("--settle", type=float, default=5.0, help="seconds of sustained steps before timing")

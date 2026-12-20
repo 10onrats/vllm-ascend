@@ -24,17 +24,24 @@ from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify as _fall
 BETA_ALIGNMENT = 16  # BF16 MTE rows start on a 32-byte UB boundary.
 HEAD_DIM = 128
 PROBE_ROWS = 16  # A Cube projection tile holds both Q and K probes for up to eight tokens.
-SIMT_THREADS = 128
-# The checkpoint streams GM->UB->GM in FOLD_ROWS-row windows. Two windows
+SIMT_THREADS = 64
+# The checkpoint streams GM->UB->GM in FOLD_ROWS-row windows. Four windows
 # cover a task, and two task slots (four buffers) rotate so a load only waits
-# for the writeback of the task two iterations back.
-FOLD_ROWS = HEAD_DIM // 2
+# for the writeback of the task two iterations back. A task folds its windows
+# in two rounds, so the second round reuses the buffers the first released.
+FOLD_ROWS = HEAD_DIM // 4
 FOLD_BUFFERS = 4
 
 VERIFY_SLOTS = 2
 VERIFY_SUBCORES = 2
 VERIFY_QKV_PROJECTIONS = 3
 MAX_VERIFY_HEADS = 128  # Bound the beta staging buffers for the model-specific fast path.
+# The verify window is the speculative query length, so it covers draft
+# lengths 0..MAX_VERIFY_WINDOW - 1. The fused kernel's UB staging grows with
+# it; the commit gate below must stay in sync with what actually compiles.
+# Window eight fills the 16-row probe tile (both Q and K probes); a larger
+# window needs a second Cube projection tile and its Gram/Solve layout.
+MAX_VERIFY_WINDOW = 8
 MAX_INDEX = torch.iinfo(torch.int32).max
 VERIFY_OWNER_ATTRIBUTE = "_ascend_tilelang_kda_verify"
 
@@ -275,9 +282,7 @@ class KDAParallelVerify:
             or replay_commit_lens.device != self.device
         ):
             return None
-        key = VerifyCompileKey(
-            batch, packed, indices.stride(0), raw_g.stride(1), lower_bound is not None, replay
-        )
+        key = VerifyCompileKey(batch, packed, indices.stride(0), raw_g.stride(1), lower_bound is not None, replay)
         executor = kernel.executor(key)
         if executor is None:
             return None
@@ -446,7 +451,7 @@ def prepare_kda_verify(layers: Sequence[object]) -> None:
             or records.key_gate.dtype != torch.bfloat16
             or dim != HEAD_DIM
             or not 0 < heads <= MAX_VERIFY_HEADS
-            or window not in (4, 8)
+            or not 2 <= window <= MAX_VERIFY_WINDOW
         ):
             continue
         if getattr(correction, VERIFY_OWNER_ATTRIBUTE, None) is None:
@@ -838,6 +843,19 @@ def _make_fold_source(window_size: int) -> str:
     V pipe: vdup builds the row's index vector once, vselr splats the
     coefficient out of the preloaded correction vector, and vmula applies it
     to both halves of the key row.
+
+    The register file only holds 24 vector slots, and a single pass keeps
+    3 * window + 6 vectors live, which fills it at window six. A window of
+    seven or more therefore folds one half of the HEAD_DIM columns at a
+    time: each pass keeps 2 * window + 4 vectors live and still reads and
+    writes every state row exactly once.
+
+    The row loop stays rolled. Unrolling it gave every (row, position)
+    pair its own gather temporary, because the gather's reinterpret
+    forces the destination to memory; the fold then spilled 169 vector
+    slots at window six. Rolled, the per-row body reuses one set of
+    temporaries and the position loop stays unrolled with its key and
+    coefficient loads hoisted out of the row loop.
     """
     lines = [
         "{",
@@ -862,67 +880,108 @@ def _make_fold_source(window_size: int) -> str:
                 f"  __ubuf__ float* cb{pos} = (fold_len > {pos}) ? ({corr_base}) : zp;",
             ]
         )
-    lines.extend(
-        [
-            "__VEC_SCOPE__ {",
-            "    auto pg32 = pset_b32(PAT_ALL);",
-            "    pto::RegTensor<float> vs0, vs1, vd0, vd1;",
-            # The per-position keys and correction rows stay in registers
-            # across the row loop.
-            "    pto::RegTensor<float> "
-            + ", ".join(f"vn{pos}{half}" for pos in range(window_size) for half in (0, 1))
-            + ";",
-            "    pto::RegTensor<float> "
-            + ", ".join(f"vc{pos}" for pos in range(window_size))
-            + ";",
-            "    vlds(vd0, dp, 0, NORM);",
-            "    vlds(vd1, dp, 64, NORM);",
-        ]
-    )
-    for pos in range(window_size):
+    if window_size > 6:
+        # A window of seven or more keeps 3 * window + 6 vectors live in one
+        # pass, past the 24-slot register file. Folding one half of the
+        # HEAD_DIM columns at a time keeps 2 * window + 4 live and leaves the
+        # S traffic unchanged: each half loads and stores its own vector.
+        halves = [0, 64]
+    else:
+        halves = [None]
+    for half in halves:
+        # The per-position keys and correction rows stay in registers across
+        # the row loop.
+        if half is None:
+            decl = "    pto::RegTensor<float> vs0, vs1, vd0, vd1;"
+            key_decl = (
+                "    pto::RegTensor<float> "
+                + ", ".join(f"vn{pos}{h}" for pos in range(window_size) for h in (0, 1))
+                + ";"
+            )
+        else:
+            decl = "    pto::RegTensor<float> vs, vd;"
+            key_decl = "    pto::RegTensor<float> " + ", ".join(f"vn{pos}" for pos in range(window_size)) + ";"
         lines.extend(
             [
-                f"    vlds(vn{pos}0, kb{pos}, 0, NORM);",
-                f"    vlds(vn{pos}1, kb{pos}, 64, NORM);",
-                f"    vlds(vc{pos}, cb{pos}, 0, NORM);",
+                "__VEC_SCOPE__ {",
+                "    auto pg32 = pset_b32(PAT_ALL);",
+                decl,
+                key_decl,
+                "    pto::RegTensor<float> " + ", ".join(f"vc{pos}" for pos in range(window_size)) + ";",
+                "    vector_u32 vidx, vspu;",
             ]
         )
-    # vselr has no f32 variant, so the register gather reads the correction
-    # rows through their uint32 view. That is a register reinterpret, not a
-    # data movement, and it keeps the splat off the Scalar pipe.
-    for pos in range(window_size):
-        lines.append(f"    vector_u32 vcu{pos} = *(vector_u32*)(&vc{pos});")
-    for r in range(FOLD_ROWS):
-        off = r * HEAD_DIM
-        lines.extend(
-            [
-                f"    vlds(vs0, sp, {off}, NORM);",
-                f"    vlds(vs1, sp, {off + 64}, NORM);",
-                "    vmul(vs0, vs0, vd0, pg32, MODE_ZEROING);",
-                "    vmul(vs1, vs1, vd1, pg32, MODE_ZEROING);",
-                f"    vector_u32 vidx{r};",
-                f"    vdup(vidx{r}, (uint32_t){r}, pg32, MODE_ZEROING);",
-            ]
-        )
-        for pos in range(window_size):
+        if half is None:
             lines.extend(
                 [
-                    f"    vector_u32 vspu{pos}_{r};",
-                    f"    vselr(vspu{pos}_{r}, vcu{pos}, vidx{r});",
-                    f"    vector_f32 vsp{pos}_{r} = *(vector_f32*)(&vspu{pos}_{r});",
-                    f"    vmula(vs0, vsp{pos}_{r}, vn{pos}0, pg32, MODE_ZEROING);",
-                    f"    vmula(vs1, vsp{pos}_{r}, vn{pos}1, pg32, MODE_ZEROING);",
+                    "    vlds(vd0, dp, 0, NORM);",
+                    "    vlds(vd1, dp, 64, NORM);",
                 ]
             )
-        lines.extend(
-            [
-                f"    vsts(vs0, sp, {off}, NORM_B32, pg32);",
-                f"    vsts(vs1, sp, {off + 64}, NORM_B32, pg32);",
-            ]
-        )
+        else:
+            lines.append(f"    vlds(vd, dp, {half}, NORM);")
+        for pos in range(window_size):
+            if half is None:
+                lines.extend(
+                    [
+                        f"    vlds(vn{pos}0, kb{pos}, 0, NORM);",
+                        f"    vlds(vn{pos}1, kb{pos}, 64, NORM);",
+                    ]
+                )
+            else:
+                lines.append(f"    vlds(vn{pos}, kb{pos}, {half}, NORM);")
+            lines.append(f"    vlds(vc{pos}, cb{pos}, 0, NORM);")
+        lines.append(f"    for (uint16_t r = 0; r < {FOLD_ROWS}; ++r) {{")
+        off = f"r * {HEAD_DIM}"
+        if half is None:
+            lines.extend(
+                [
+                    f"      vlds(vs0, sp, {off}, NORM);",
+                    f"      vlds(vs1, sp, {off} + 64, NORM);",
+                    "      vmul(vs0, vs0, vd0, pg32, MODE_ZEROING);",
+                    "      vmul(vs1, vs1, vd1, pg32, MODE_ZEROING);",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    f"      vlds(vs, sp, {off} + {half}, NORM);",
+                    "      vmul(vs, vs, vd, pg32, MODE_ZEROING);",
+                ]
+            )
+        lines.append("      vdup(vidx, (uint32_t)r, pg32, MODE_ZEROING);")
+        for pos in range(window_size):
+            # vselr has no f32 variant, so the gather reads the correction
+            # row through its uint32 view and the FMA reads the gather result
+            # through its f32 view: register reinterprets, not data movements.
+            # The result is consumed in place, without a named f32 copy, so
+            # a window of six fits the single pass in the 24-slot file.
+            lines.extend(
+                [
+                    "      {",
+                    f"        vselr(vspu, (vector_u32&)vc{pos}, vidx);",
+                    (
+                        f"        vmula(vs0, (vector_f32&)vspu, vn{pos}0, pg32, MODE_ZEROING);"
+                        f"        vmula(vs1, (vector_f32&)vspu, vn{pos}1, pg32, MODE_ZEROING);"
+                        if half is None
+                        else f"        vmula(vs, (vector_f32&)vspu, vn{pos}, pg32, MODE_ZEROING);"
+                    ),
+                    "      }",
+                ]
+            )
+        if half is None:
+            lines.extend(
+                [
+                    f"      vsts(vs0, sp, {off}, NORM_B32, pg32);",
+                    f"      vsts(vs1, sp, {off} + 64, NORM_B32, pg32);",
+                ]
+            )
+        else:
+            lines.append(f"      vsts(vs, sp, {off} + {half}, NORM_B32, pg32);")
+        lines.append("    }")
+        lines.append("}")
     lines.extend(
         [
-            "  }",
             "}",
         ]
     )
@@ -945,6 +1004,9 @@ def _make_push_source(window_size: int) -> str:
     # Only the 2 * window_size live probe rows take part; the GEMM pads the
     # tile out to PROBE_ROWS with zeros that must stay zero.
     probe_rows = 2 * window_size
+    # Rows are padded to 32 bytes so the apply's per-row vector load of the
+    # transposed table stays aligned for every window size.
+    t1_row = (window_size + 7) // 8 * 8
     lines = [
         "{",
         "  __ubuf__ float* Pp = (__ubuf__ float*)P_ub.data();",
@@ -989,11 +1051,20 @@ def _make_push_source(window_size: int) -> str:
             "  uint32_t one = 1;",
             "  auto pg1 = pto::CreatePredicate<float>(one);",
             "  pto::RegTensor<float> vn0, vn1, vp0, vp1, vt0, vt1, vs0;",
+            # Dead positions get an explicit zero column. The apply gathers
+            # a whole t1 row and multiplies every position by its (zeroed)
+            # correction, which relies on 0 * t1 == 0; a never-written slot
+            # holds whatever the UB last carried, and a NaN there poisons the
+            # whole Y row even though the position is dead.
+            "  pto::RegTensor<float> vz;",
+            "  vdup(vz, 0.0f, pg32, MODE_ZEROING);",
         ]
     )
     for pos in range(window_size):
         off = pos * HEAD_DIM
-        lines.extend([f"  if (fold_len > {pos}) {{", f"    vlds(vn0, np, {off}, NORM);", f"    vlds(vn1, np, {off + 64}, NORM);"])
+        lines.extend(
+            [f"  if (fold_len > {pos}) {{", f"    vlds(vn0, np, {off}, NORM);", f"    vlds(vn1, np, {off + 64}, NORM);"]
+        )
         for r in range(probe_rows):
             prow = r * HEAD_DIM
             lines.extend(
@@ -1009,10 +1080,16 @@ def _make_push_source(window_size: int) -> str:
                     # which serialized on UB->Scalar latency.
                     "    vadd(vt0, vt0, vt1, pg32, MODE_ZEROING);",
                     "    vcadd(vs0, vt0, pg32, MODE_ZEROING);",
-                    f"    vsts(vs0, tp, {pos * probe_rows + r}, ONEPT_B32, pg1);",
+                    f"    vsts(vs0, tp, {r * t1_row + pos}, ONEPT_B32, pg1);",
                 ]
             )
-        lines.append("  }")
+        lines.extend(
+            [
+                "  } else {",
+                *[f"    vsts(vz, tp, {r * t1_row + pos}, ONEPT_B32, pg1);" for r in range(probe_rows)],
+                "  }",
+            ]
+        )
     lines.extend(
         [
             "}",
@@ -1044,12 +1121,18 @@ def _make_apply_source(window_size: int) -> str:
 
     Y[i] += sum_p t1[p][i] * c[p] over the 2 * window live probe rows.
 
-    t1 is (2 * window) x window, so the transpose the Scalar used to perform
-    and the per-row scalar multipliers both stay on the V pipe: one load
-    covers the whole table and vselr splats out the multiplier a row needs,
-    the same broadcast the fold uses for its coefficients. Dead positions
-    read the zero buffer, which keeps the row loop free of branches.
+    t1 is stored transposed, as (2 * window) rows of window multipliers, so
+    the per-row scalars stay on the V pipe: one load covers the whole row and
+    vselr splats out the multiplier a position needs, the same broadcast the
+    fold uses for its coefficients. Dead positions read the zero buffer,
+    which keeps the row loop free of branches.
+
+    The loops stay rolled and share one vector scope with a single set of
+    temporaries: unrolling them gave every (row, position) pair its own
+    named vector, which spilled 24 vector slots, exactly the VF stack limit,
+    as soon as the window reached five.
     """
+    t1_row = (window_size + 7) // 8 * 8
     lines = [
         "{",
         "  __ubuf__ float* yp = (__ubuf__ float*)Y_ub.data();",
@@ -1058,40 +1141,31 @@ def _make_apply_source(window_size: int) -> str:
         "  __ubuf__ float* zp = (__ubuf__ float*)zero.data();",
         "  __ubuf__ int32_t* mp = (__ubuf__ int32_t*)push_meta.data();",
         "  int fold_len = mp[0];",
+        "  __VEC_SCOPE__ {",
+        "    auto pg32 = pset_b32(PAT_ALL);",
+        "    pto::RegTensor<float> vy, vc, vt;",
+        "    vector_u32 vtu, vidx, vspu;",
+        "    vector_f32 vsp;",
+        "    for (uint16_t h = 0; h < 2; ++h) {",
+        "      int h_off = h * 64;",
+        f"      for (uint16_t r = 0; r < {2 * window_size}; ++r) {{",
+        f"        vlds(vt, tp, r * {t1_row}, NORM);",
+        "        vtu = *(vector_u32*)(&vt);",
+        f"        vlds(vy, yp, r * {HEAD_DIM} + h_off, NORM);",
+        f"        for (uint16_t p = 0; p < {window_size}; ++p) {{",
+        f"          __ubuf__ float* cb = (fold_len > p) ? (cp + p * {HEAD_DIM}) : zp;",
+        "          vlds(vc, cb, h_off, NORM);",
+        "          vdup(vidx, (uint32_t)p, pg32, MODE_ZEROING);",
+        "          vselr(vspu, vtu, vidx);",
+        "          vsp = *(vector_f32*)(&vspu);",
+        "          vmula(vy, vsp, vc, pg32, MODE_ZEROING);",
+        "        }",
+        f"        vsts(vy, yp, r * {HEAD_DIM} + h_off, NORM_B32, pg32);",
+        "      }",
+        "    }",
+        "  }",
+        "}",
     ]
-    for pos in range(window_size):
-        lines.append(
-            f"  __ubuf__ float* cb{pos} = (fold_len > {pos}) ? (cp + {pos * HEAD_DIM}) : zp;"
-        )
-    for h_off in (0, 64):
-        lines.extend(
-            [
-                "  __VEC_SCOPE__ {",
-                "    auto pg32 = pset_b32(PAT_ALL);",
-                "    pto::RegTensor<float> vy, vc, vt;",
-                "    vlds(vt, tp, 0, NORM);",
-                "    vector_u32 vtu = *(vector_u32*)(&vt);",
-            ]
-        )
-        for r in range(2 * window_size):
-            prow = r * HEAD_DIM + h_off
-            lines.append(f"    vlds(vy, yp, {prow}, NORM);")
-            for pos in range(window_size):
-                tag = f"{h_off}_{pos}_{r}"
-                lines.extend(
-                    [
-                        f"    vlds(vc, cb{pos}, {h_off}, NORM);",
-                        f"    vector_u32 vidx_{tag};",
-                        f"    vdup(vidx_{tag}, (uint32_t){pos * 2 * window_size + r}, pg32, MODE_ZEROING);",
-                        f"    vector_u32 vspu_{tag};",
-                        f"    vselr(vspu_{tag}, vtu, vidx_{tag});",
-                        f"    vector_f32 vsp_{tag} = *(vector_f32*)(&vspu_{tag});",
-                        f"    vmula(vy, vsp_{tag}, vc, pg32, MODE_ZEROING);",
-                    ]
-                )
-            lines.append(f"    vsts(vy, yp, {prow}, NORM_B32, pg32);")
-        lines.append("  }")
-    lines.append("}")
     return "\n".join(lines)
 
 
@@ -1165,21 +1239,21 @@ def _make_kda_verify_kernel(
             T.copy(src[row : row + HEAD_DIM, 0:HEAD_DIM], tile)
 
     @T.macro
-    def _fold_load(src, state_row, first, second, first_flag, second_flag):
-        # Both windows of a task are loaded as soon as its Cube token arrives,
-        # long before the V pipe folds them. Each buffer owns an MTE3->MTE2
-        # flag: a load waits for the writeback that last used the buffer, and
-        # the writeback releases it. The waits ride the MTE2 pipe, so they
-        # never block the Scalar or the V pipe.
+    def _fold_load(src, state_row, first, second, first_flag, second_flag, base):
+        # Two adjacent windows of a task are loaded together, as soon as its
+        # Cube token arrives and long before the V pipe folds them. Each
+        # buffer owns an MTE3->MTE2 flag: a load waits for the writeback that
+        # last used the buffer, and the writeback releases it. The waits ride
+        # the MTE2 pipe, so they never block the Scalar or the V pipe.
         T.ascend_wait_flag("MTE3_MTE2", first_flag)
-        T.copy(src[state_row : state_row + FOLD_ROWS, 0:HEAD_DIM], first)
+        T.copy(src[state_row + base : state_row + base + FOLD_ROWS, 0:HEAD_DIM], first)
         T.ascend_set_flag("MTE2_V", 6)
         T.ascend_wait_flag("MTE3_MTE2", second_flag)
-        T.copy(src[state_row + FOLD_ROWS : state_row + 2 * FOLD_ROWS, 0:HEAD_DIM], second)
+        T.copy(src[state_row + base + FOLD_ROWS : state_row + base + 2 * FOLD_ROWS, 0:HEAD_DIM], second)
         T.ascend_set_flag("MTE2_V", 6)
 
     @T.macro
-    def _fold_run(src, state_row, buf, buf_flag, row_base, fold_len, corr, meta, push_d, keys, zero):
+    def _fold_run(src, state_row, buf, buf_flag, row_base, corr, meta, push_d, keys, zero, fold_len):
         T.ascend_wait_flag("MTE2_V", 6)
         meta[0] = fold_len
         meta[1] = row_base
@@ -1204,12 +1278,36 @@ def _make_kda_verify_kernel(
         T.ascend_set_flag("MTE3_MTE2", buf_flag)
 
     @T.macro
-    def _fold_pair(src, state_row, first, second, first_flag, second_flag, corr, meta, push_d, keys, zero, fold_len):
-        _fold_run(src, state_row, first, first_flag, 0, fold_len, corr, meta, push_d, keys, zero)
-        _fold_run(src, state_row, second, second_flag, FOLD_ROWS, fold_len, corr, meta, push_d, keys, zero)
+    def _fold_task(src, row, first, second, flag0, flag1, corr, meta, push_d, keys, zero, fold_len):
+        # One task folds its HEAD_DIM state rows in two rounds of two
+        # FOLD_ROWS windows. The second round's loads wait on the flags the
+        # first round's writebacks set, so they reuse the buffers it released.
+        _fold_load(src, row, first, second, flag0, flag1, 0)
+        _fold_run(src, row, first, flag0, 0, corr, meta, push_d, keys, zero, fold_len)
+        _fold_run(src, row, second, flag1, FOLD_ROWS, corr, meta, push_d, keys, zero, fold_len)
+        _fold_load(src, row, first, second, flag0, flag1, 2 * FOLD_ROWS)
+        _fold_run(src, row, first, flag0, 2 * FOLD_ROWS, corr, meta, push_d, keys, zero, fold_len)
+        _fold_run(src, row, second, flag1, 3 * FOLD_ROWS, corr, meta, push_d, keys, zero, fold_len)
 
     @T.macro
-    def _push_task(probe, decay, keys, corr_gm, corr_ub, record, head, decay_fold, key_fold, decay_f32, key_f32, push_d, scratch, t1, meta, fold_len):
+    def _push_task(
+        probe,
+        decay,
+        keys,
+        corr_gm,
+        corr_ub,
+        record,
+        head,
+        decay_fold,
+        key_fold,
+        decay_f32,
+        key_f32,
+        push_d,
+        scratch,
+        t1,
+        meta,
+        fold_len,
+    ):
         T.copy(decay[record, head, 0:window_size, 0:HEAD_DIM], decay_fold)
         T.copy(keys[record, head, 0:window_size, 0:HEAD_DIM], key_fold)
         T.copy(corr_gm[record, head, 0:window_size, 0:HEAD_DIM], corr_ub)
@@ -1236,7 +1334,8 @@ def _make_kda_verify_kernel(
         )
 
     # Compile-time pair ranges make the Cube and both AIV credit counts agree.
-    assert window_size in (4, 8) and (batch_size > 0) and (num_heads > 0) and (state_row_stride >= num_heads * HEAD_DIM)
+    assert 2 <= window_size <= MAX_VERIFY_WINDOW
+    assert batch_size > 0 and num_heads > 0 and state_row_stride >= num_heads * HEAD_DIM
     state_total_rows = T.dynamic("state_total_rows")
     total_tasks = batch_size * num_heads
     pairs_total = (total_tasks + 1) // 2
@@ -1450,8 +1549,11 @@ def _make_kda_verify_kernel(
                 push_scratch = T.alloc_shared((window_size * 2 * push_rows,), "float32")
                 # apply loads t1 with one 64-lane vlds, so the table is padded
                 # to a full vector even though only 2 * window rows are live.
-                t1_0 = T.alloc_shared((window_size * push_rows * 2,), "float32")
-                t1_1 = T.alloc_shared((window_size * push_rows * 2,), "float32")
+                # The apply gathers one 64-lane vector per probe row, so the
+                # table needs one vector of tail padding past its last row.
+                t1_row = (window_size + 7) // 8 * 8
+                t1_0 = T.alloc_shared((2 * window_size * t1_row + 64,), "float32")
+                t1_1 = T.alloc_shared((2 * window_size * t1_row + 64,), "float32")
                 fold_meta = T.alloc_shared((4,), "int32")
                 push_meta_0 = T.alloc_shared((4,), "int32")
                 push_meta_1 = T.alloc_shared((4,), "int32")
@@ -1471,14 +1573,24 @@ def _make_kda_verify_kernel(
                 T.ascend_set_flag("FIX_M", 1)
                 pt0_0 = 2 * pair_start
                 _prefetch_state(
-                    checkpoint_ptr, state_indices_ptr,
-                    pt0_0, S_l1_0, num_heads, state_row_stride, null_block_id,
+                    checkpoint_ptr,
+                    state_indices_ptr,
+                    pt0_0,
+                    S_l1_0,
+                    num_heads,
+                    state_row_stride,
+                    null_block_id,
                 )
                 pt1_0 = pt0_0 + 1
                 if even_tasks or pt1_0 < total_tasks:
                     _prefetch_state(
-                        checkpoint_ptr, state_indices_ptr,
-                        pt1_0, S_l1_1, num_heads, state_row_stride, null_block_id,
+                        checkpoint_ptr,
+                        state_indices_ptr,
+                        pt1_0,
+                        S_l1_1,
+                        num_heads,
+                        state_row_stride,
+                        null_block_id,
                     )
                 if use_replay:
                     # The Vector's fold writes pair `pair_start` back to GM
@@ -1488,14 +1600,24 @@ def _make_kda_verify_kernel(
                 if my_pairs > 1:
                     pt0_1 = 2 * (pair_start + 1)
                     _prefetch_state(
-                        checkpoint_ptr, state_indices_ptr,
-                        pt0_1, S_l1_2, num_heads, state_row_stride, null_block_id,
+                        checkpoint_ptr,
+                        state_indices_ptr,
+                        pt0_1,
+                        S_l1_2,
+                        num_heads,
+                        state_row_stride,
+                        null_block_id,
                     )
                     pt1_1 = pt0_1 + 1
                     if even_tasks or pt1_1 < total_tasks:
                         _prefetch_state(
-                            checkpoint_ptr, state_indices_ptr,
-                            pt1_1, S_l1_3, num_heads, state_row_stride, null_block_id,
+                            checkpoint_ptr,
+                            state_indices_ptr,
+                            pt1_1,
+                            S_l1_3,
+                            num_heads,
+                            state_row_stride,
+                            null_block_id,
                         )
                     if use_replay:
                         T.ascend_cross_core_set_flag(2, "PIPE_MTE2", 6)
@@ -1539,13 +1661,23 @@ def _make_kda_verify_kernel(
                         ntid0 = tid0 + 4
                         if buffer_slot == 0:
                             _prefetch_state(
-                                checkpoint_ptr, state_indices_ptr,
-                                ntid0, S_l1_0, num_heads, state_row_stride, null_block_id,
+                                checkpoint_ptr,
+                                state_indices_ptr,
+                                ntid0,
+                                S_l1_0,
+                                num_heads,
+                                state_row_stride,
+                                null_block_id,
                             )
                         else:
                             _prefetch_state(
-                                checkpoint_ptr, state_indices_ptr,
-                                ntid0, S_l1_2, num_heads, state_row_stride, null_block_id,
+                                checkpoint_ptr,
+                                state_indices_ptr,
+                                ntid0,
+                                S_l1_2,
+                                num_heads,
+                                state_row_stride,
+                                null_block_id,
                             )
                     if valid0:
                         T.ascend_wait_flag("M_FIX", 0)
@@ -1566,13 +1698,23 @@ def _make_kda_verify_kernel(
                         if even_tasks or ntid1 < total_tasks:
                             if buffer_slot == 0:
                                 _prefetch_state(
-                                    checkpoint_ptr, state_indices_ptr,
-                                    ntid1, S_l1_1, num_heads, state_row_stride, null_block_id,
+                                    checkpoint_ptr,
+                                    state_indices_ptr,
+                                    ntid1,
+                                    S_l1_1,
+                                    num_heads,
+                                    state_row_stride,
+                                    null_block_id,
                                 )
                             else:
                                 _prefetch_state(
-                                    checkpoint_ptr, state_indices_ptr,
-                                    ntid1, S_l1_3, num_heads, state_row_stride, null_block_id,
+                                    checkpoint_ptr,
+                                    state_indices_ptr,
+                                    ntid1,
+                                    S_l1_3,
+                                    num_heads,
+                                    state_row_stride,
+                                    null_block_id,
                                 )
                         # One token per pair, whether or not its second task
                         # exists: each AIV consumes one per iteration.
@@ -1964,16 +2106,40 @@ def _make_kda_verify_kernel(
                                         if cur_slot == 0:
                                             _push_task(
                                                 P_ub,
-                                                decay_ptr, normalized_key_ptr, correction_ptr, correction_fold_0,
-                                                fold_record, current_head, decay_fold, normalized_key_fold,
-                                                decay_fold_f32, key_fold_f32, push_D, push_scratch, t1_0, push_meta_0, fold_len,
+                                                decay_ptr,
+                                                normalized_key_ptr,
+                                                correction_ptr,
+                                                correction_fold_0,
+                                                fold_record,
+                                                current_head,
+                                                decay_fold,
+                                                normalized_key_fold,
+                                                decay_fold_f32,
+                                                key_fold_f32,
+                                                push_D,
+                                                push_scratch,
+                                                t1_0,
+                                                push_meta_0,
+                                                fold_len,
                                             )
                                         else:
                                             _push_task(
                                                 P_ub,
-                                                decay_ptr, normalized_key_ptr, correction_ptr, correction_fold_1,
-                                                fold_record, current_head, decay_fold, normalized_key_fold,
-                                                decay_fold_f32, key_fold_f32, push_D, push_scratch, t1_1, push_meta_1, fold_len,
+                                                decay_ptr,
+                                                normalized_key_ptr,
+                                                correction_ptr,
+                                                correction_fold_1,
+                                                fold_record,
+                                                current_head,
+                                                decay_fold,
+                                                normalized_key_fold,
+                                                decay_fold_f32,
+                                                key_fold_f32,
+                                                push_D,
+                                                push_scratch,
+                                                t1_1,
+                                                push_meta_1,
+                                                fold_len,
                                             )
                                 T.ascend_set_flag("V_MTE3", 1)
                                 T.ascend_wait_flag("V_MTE3", 1)
@@ -2274,27 +2440,77 @@ def _make_kda_verify_kernel(
                                 fold_page_g = state_indices_ptr[fold_request_g]
                                 fold_len_g = T.min(replay_lens_ub[fold_request_g], window_size)
                                 has_replay_g = (
-                                    (replay_rows_ub[fold_request_g] >= 0) & (fold_len_g > 0) & (fold_page_g > null_block_id)
+                                    (replay_rows_ub[fold_request_g] >= 0)
+                                    & (fold_len_g > 0)
+                                    & (fold_page_g > null_block_id)
                                 )
                                 if has_replay_g:
-                                    # Load both windows now and fold them; each
-                                    # writeback hands its buffer back to MTE2.
                                     # Issuing the loads before _push_task hangs
                                     # the kernel on 950DT, so they stay here.
                                     fold_state_row_g = fold_page_g * state_row_stride + fold_head_g * HEAD_DIM
                                     fold_case = step % 2
                                     if fold_case == 0:
-                                        _fold_load(checkpoint_ptr, fold_state_row_g, state_fold_0, state_fold_1, 0, 1)
                                         if cur_slot_g == 0:
-                                            _fold_pair(checkpoint_ptr, fold_state_row_g, state_fold_0, state_fold_1, 0, 1, correction_fold_0, fold_meta, push_D, key_fold_f32, fold_zero, fold_len_g)
+                                            _fold_task(
+                                                checkpoint_ptr,
+                                                fold_state_row_g,
+                                                state_fold_0,
+                                                state_fold_1,
+                                                0,
+                                                1,
+                                                correction_fold_0,
+                                                fold_meta,
+                                                push_D,
+                                                key_fold_f32,
+                                                fold_zero,
+                                                fold_len_g,
+                                            )
                                         else:
-                                            _fold_pair(checkpoint_ptr, fold_state_row_g, state_fold_0, state_fold_1, 0, 1, correction_fold_1, fold_meta, push_D, key_fold_f32, fold_zero, fold_len_g)
+                                            _fold_task(
+                                                checkpoint_ptr,
+                                                fold_state_row_g,
+                                                state_fold_0,
+                                                state_fold_1,
+                                                0,
+                                                1,
+                                                correction_fold_1,
+                                                fold_meta,
+                                                push_D,
+                                                key_fold_f32,
+                                                fold_zero,
+                                                fold_len_g,
+                                            )
                                     elif fold_case == 1:
-                                        _fold_load(checkpoint_ptr, fold_state_row_g, state_fold_2, state_fold_3, 2, 3)
                                         if cur_slot_g == 0:
-                                            _fold_pair(checkpoint_ptr, fold_state_row_g, state_fold_2, state_fold_3, 2, 3, correction_fold_0, fold_meta, push_D, key_fold_f32, fold_zero, fold_len_g)
+                                            _fold_task(
+                                                checkpoint_ptr,
+                                                fold_state_row_g,
+                                                state_fold_2,
+                                                state_fold_3,
+                                                2,
+                                                3,
+                                                correction_fold_0,
+                                                fold_meta,
+                                                push_D,
+                                                key_fold_f32,
+                                                fold_zero,
+                                                fold_len_g,
+                                            )
                                         else:
-                                            _fold_pair(checkpoint_ptr, fold_state_row_g, state_fold_2, state_fold_3, 2, 3, correction_fold_1, fold_meta, push_D, key_fold_f32, fold_zero, fold_len_g)
+                                            _fold_task(
+                                                checkpoint_ptr,
+                                                fold_state_row_g,
+                                                state_fold_2,
+                                                state_fold_3,
+                                                2,
+                                                3,
+                                                correction_fold_1,
+                                                fold_meta,
+                                                push_D,
+                                                key_fold_f32,
+                                                fold_zero,
+                                                fold_len_g,
+                                            )
                 T.ascend_wait_flag("V_MTE2", 0)
                 T.ascend_wait_flag("V_MTE2", 2)
                 T.ascend_wait_flag("V_MTE2", 1)
