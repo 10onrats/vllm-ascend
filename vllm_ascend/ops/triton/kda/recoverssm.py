@@ -1535,7 +1535,7 @@ class KDARecoverSSMCommitContext:
     def prepare_tilelang_commit(self, *, register: bool = True) -> bool:
         """Build the pointer table and kernel holder once per context."""
         if self.tilelang_commit is None:
-            from vllm_ascend.ops.tilelang.kimi.kda_commit import KDACommitJitKernel
+            from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import KDACommitJitKernel
 
             checkpoint = self.checkpoints[0]
             correction = self.correction_caches[0]
@@ -1570,7 +1570,7 @@ class KDARecoverSSMCommitContext:
         )
 
     def _tilelang_commit_key(self, stride: int) -> Any:
-        from vllm_ascend.ops.tilelang.kimi.kda_commit import _layout_key
+        from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import _layout_key
 
         tilelang_commit = self.tilelang_commit
         if stride not in tilelang_commit["keys"]:

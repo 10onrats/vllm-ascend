@@ -23,7 +23,7 @@ if os.path.isdir(os.path.join(_SCRIPT_DIR, "tilelang")):
 import torch
 import torch_npu  # noqa: F401
 
-from vllm_ascend.ops.tilelang.kimi.kda_commit import CommitKey, KDACommitJitKernel, _layout_key
+from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import CommitKey, KDACommitJitKernel, _layout_key
 from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import HEAD_DIM
 
 
