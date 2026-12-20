@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from types import SimpleNamespace
-from unittest.mock import Mock
-
 import pytest
 import torch
 
@@ -73,33 +70,3 @@ def test_same_pointer_shape_stride_with_changed_dtype_rebuilds():
     current = state._get_aligned_state_index_views(interpreted)
     assert current is not rows
     assert all(row.dtype == torch.float32 for row in current)
-
-
-def test_remove_request_folds_pending_before_super(monkeypatch):
-    state = AscendMambaHybridModelState.__new__(AscendMambaHybridModelState)
-    state.recoverssm = object()
-    state.device = torch.device("cpu")
-    state._kda_request_slots = {"req": 3}
-    replay = SimpleNamespace(fold_departure=Mock())
-    context = SimpleNamespace(deferred_replay=replay)
-    monkeypatch.setattr(
-        AscendMambaHybridModelState,
-        "_kda_commit_context",
-        lambda self: context,
-    )
-    super_called = []
-    monkeypatch.setattr(
-        AscendMambaHybridModelState.__mro__[1],
-        "remove_request",
-        lambda self, req_id: super_called.append(req_id),
-    )
-
-    state.remove_request("req")
-
-    replay.fold_departure.assert_called_once()
-    torch.testing.assert_close(
-        replay.fold_departure.call_args.args[0],
-        torch.tensor([3], dtype=torch.int32),
-    )
-    assert super_called == ["req"]
-    assert "req" not in state._kda_request_slots

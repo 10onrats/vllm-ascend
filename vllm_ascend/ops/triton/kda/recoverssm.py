@@ -143,7 +143,6 @@ def _kda_recoverssm_verify_kernel(
     eos = tl.load(query_start_loc_ptr + (pid_b + 1) * stride_query_start_loc).to(tl.int64)
     query_len = eos - bos
     state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(tl.int64)
-    record_row = pid_b.to(tl.int64)
 
     offs_k = tl.arange(0, BK)
     offs_v = pid_v * BV + tl.arange(0, BV)
@@ -194,7 +193,6 @@ def _kda_recoverssm_verify_kernel(
         mask=mask_k,
         other=0.0 if mask_k is not None else None,
     ).to(tl.float32)
-
     for token_offset in range(tl.maximum(query_len - 1, 0)):
         token = bos + token_offset
         q = tl.load(
@@ -240,7 +238,7 @@ def _kda_recoverssm_verify_kernel(
 
         correction_ptr = (
             correction_cache_ptr
-            + record_row * stride_correction_block
+            + pid_b * stride_correction_block
             + pid_h * stride_correction_head
             + token_offset * stride_correction_pos
         )
@@ -250,10 +248,10 @@ def _kda_recoverssm_verify_kernel(
             mask=mask_v,
         )
         if pid_v == 0:
-            record = (record_row * tl.num_programs(1) + pid_h) * SPEC_QUERY_LEN + token_offset
+            record = (pid_b * tl.num_programs(1) + pid_h) * SPEC_QUERY_LEN + token_offset
             tl.store(decay_cache_ptr + record * K + offs_k, decay, mask=mask_k)
             tl.store(normalized_key_cache_ptr + record * K + offs_k, normalized_k, mask=mask_k)
-            kg_ptr = kg_cache_ptr + record_row * stride_kg_block + pid_h * stride_kg_head + token_offset * stride_kg_pos
+            kg_ptr = kg_cache_ptr + pid_b * stride_kg_block + pid_h * stride_kg_head + token_offset * stride_kg_pos
             tl.store(
                 kg_ptr + offs_k * stride_kg_dim,
                 k,
@@ -304,7 +302,7 @@ def _kda_recoverssm_verify_kernel(
 
         correction_ptr = (
             correction_cache_ptr
-            + record_row * stride_correction_block
+            + pid_b * stride_correction_block
             + pid_h * stride_correction_head
             + token_offset * stride_correction_pos
         )
@@ -314,10 +312,10 @@ def _kda_recoverssm_verify_kernel(
             mask=mask_v,
         )
         if pid_v == 0:
-            record = (record_row * tl.num_programs(1) + pid_h) * SPEC_QUERY_LEN + token_offset
+            record = (pid_b * tl.num_programs(1) + pid_h) * SPEC_QUERY_LEN + token_offset
             tl.store(decay_cache_ptr + record * K + offs_k, decay, mask=mask_k)
             tl.store(normalized_key_cache_ptr + record * K + offs_k, normalized_k, mask=mask_k)
-            kg_ptr = kg_cache_ptr + record_row * stride_kg_block + pid_h * stride_kg_head + token_offset * stride_kg_pos
+            kg_ptr = kg_cache_ptr + pid_b * stride_kg_block + pid_h * stride_kg_head + token_offset * stride_kg_pos
             tl.store(
                 kg_ptr + offs_k * stride_kg_dim,
                 k,
@@ -794,7 +792,8 @@ class KDARecoverSSMCommitContext:
     # dropped instead of pinning their retired device tensors. Each entry is a
     # weakref, or the layer itself when it cannot be weakly referenced.
     layer_refs: tuple[Any, ...]
-    # TileLang commit backend, prepared lazily on the first non-aligned step.
+    # Opaque TileLang commit holder (kernel, plan buffer, keys), filled
+    # lazily by the TileLang module on the first non-aligned step.
     tilelang_commit: Any | None = None
     # The TileLang fused verify's deferral plan, or None without TileLang.
     # ``commit`` applies a staged plan through two generic hooks: the plan
@@ -1032,239 +1031,6 @@ class KDARecoverSSMCommitContext:
         _commit_contexts.append(context)
         return context
 
-    def fold_rows(
-        self,
-        states: torch.Tensor,
-        record_slots: torch.Tensor,
-        pending: torch.Tensor,
-    ) -> None:
-        """Fold ``pending`` tokens from ``record_slots`` into ``states`` with
-        the ordinary commit kernels, reading each row's records from the
-        routed slot instead of the batch row. The plan buffers are sized for
-        the largest step, so a departing request borrows them."""
-        states = states.to(torch.int32)
-        record_slots = record_slots.to(torch.int32)
-        pending = pending.to(torch.int32)
-        batch = states.shape[0]
-        commit_lens = self.commit_lens[:batch]
-        state_commit_lens = self.state_commit_lens[:batch]
-        boundary_commit_lens = self.boundary_commit_lens[:batch]
-        final_state_indices = self.final_state_indices[:batch]
-        boundary_state_indices = self.boundary_state_indices[:batch]
-        boundary_recovery_lens = self.boundary_recovery_lens[:batch]
-        commit_lens.copy_(pending)
-        state_commit_lens.copy_(pending)
-        boundary_commit_lens.zero_()
-        final_state_indices.copy_(states)
-        boundary_state_indices.fill_(NULL_BLOCK_ID)
-        boundary_recovery_lens.zero_()
-        compact_conv_state(
-            self.conv_states[0],
-            self.conv_state_base_addrs,
-            self.conv_state_block_strides,
-            self.conv_state_dim_strides,
-            self.conv_state_token_strides,
-            states,
-            commit_lens,
-            final_state_indices,
-            boundary_state_indices,
-            boundary_recovery_lens,
-            conv_history_len=self.conv_history_len,
-            align_mode=False,
-            dim_stride=self.conv_dim_stride,
-            null_block_id=NULL_BLOCK_ID,
-        )
-        state_ref = self.checkpoints[0]
-        correction_ref = self.correction_caches[0]
-        _, num_heads, value_dim, key_dim = state_ref.shape
-        block_k = triton.next_power_of_2(key_dim)
-        matrix_element_size = correction_ref.element_size()
-        is_a5 = is_950()
-        value_tile = RECOVERSSM_VALUE_TILE * 2 if is_a5 else RECOVERSSM_VALUE_TILE
-        bytes_per_row = RECOVERSSM_COMMIT_UB_MATRICES * block_k * matrix_element_size
-        max_rows = max(1, get_ub_size_bytes() // bytes_per_row - RECOVERSSM_COMMIT_UB_HEADROOM_ROWS)
-        value_tile = min(value_tile, 1 << (max_rows.bit_length() - 1))
-        block_v = min(triton.next_power_of_2(value_dim), value_tile)
-        grid = (triton.cdiv(value_dim, block_v) * len(self.checkpoints) * num_heads * batch,)
-        commit_prefix_args = (
-            state_ref,
-            self.state_base_addrs,
-            self.state_block_strides,
-            correction_ref,
-            self.correction_cache_base_addrs,
-            self.correction_cache_block_strides,
-            states,
-        )
-        commit_suffix_args = (
-            final_state_indices,
-            boundary_state_indices,
-            boundary_recovery_lens,
-            NULL_BLOCK_ID,
-            state_ref.stride(1),
-            state_ref.stride(2),
-            state_ref.stride(3),
-            correction_ref.stride(1),
-            correction_ref.stride(2),
-            correction_ref.stride(3),
-            states.stride(0),
-            len(self.checkpoints),
-        )
-        ordinary_options = {}
-        ordinary_meta = dict(
-            K=key_dim,
-            V=value_dim,
-            BK=block_k,
-            BV=block_v,
-            NUM_HEADS=num_heads,
-            decay_base_addrs_ptr=self.decay_base_addrs,
-            normalized_key_base_addrs_ptr=self.normalized_key_base_addrs,
-            SPEC_QUERY_LEN=self.spec_query_len,
-            num_warps=4,
-            num_stages=2,
-        )
-        if is_a5:
-            grid = (get_vectorcore_num(),)
-            ordinary_options = {"batch": batch}
-            ordinary_meta = {**ordinary_meta, "num_stages": 1}
-        _commit_kda_state_kernel[grid](
-            *commit_prefix_args,
-            state_commit_lens,
-            *commit_suffix_args,
-            **ordinary_meta,
-            ALIGN_MODE=False,
-            record_rows_ptr=record_slots,
-            HAS_RECORD_ROWS=True,
-            **ordinary_options,
-        )
-
-    def _launch_tilelang_commit(
-        self,
-        batch: int,
-        state_indices: torch.Tensor,
-        record_rows: torch.Tensor | None,
-    ) -> bool:
-        """Fold this step's accepted tokens with the TileLang commit kernel.
-
-        Returns False when the layout is unsupported so the caller keeps the
-        Triton commit. One launch per layer, mirroring the verify kernel's
-        interface: tensors are passed directly, no pointer tables.
-        ``record_rows`` selects each row's record slot; None reads each row
-        from its own slot.
-        """
-        if batch == 0 or self.spec_query_len > 8 or len(self.checkpoints) == 0:
-            return False
-        if not self.prepare_tilelang_commit():
-            return False
-        tilelang_commit = self.tilelang_commit
-        kernel = tilelang_commit["kernel"]
-        stride = state_indices.stride(0)
-        key = self._tilelang_commit_key(stride)
-        if key.capacity < batch:
-            return False
-        if tilelang_commit["plan_buffer"] is None:
-            # The packed ABI checks the plan's shape against the capacity
-            # compiled into the key, which is the record cache's row count.
-            tilelang_commit["plan_buffer"] = torch.empty(
-                3, self.correction_caches[0].shape[0], dtype=torch.int32, device=state_indices.device
-            )
-            tilelang_commit["record_arange"] = torch.arange(
-                self.correction_caches[0].shape[0], dtype=torch.int32, device=state_indices.device
-            )
-        plan_buffer = tilelang_commit["plan_buffer"]
-        plan_buffer[0, :batch].copy_(self.commit_lens[:batch])
-        plan_buffer[1, :batch].copy_(self.final_state_indices[:batch])
-        if record_rows is None:
-            plan_buffer[2, :batch].copy_(tilelang_commit["record_arange"][:batch])
-        else:
-            plan_buffer[2, :batch].copy_(record_rows[:batch])
-        state_ref = self.checkpoints[0]
-        pages, heads = state_ref.shape[0], state_ref.shape[1]
-        row_stride = state_ref.stride(0) // 128
-        rows = (pages - 1) * row_stride + heads * 128
-        state_flat = state_ref.as_strided(
-            (rows, 128),
-            (128, 1),
-        )
-        page_ids = state_indices[:batch]
-        for state, correction, normalized_key, decay in zip(
-            self.checkpoints,
-            self.correction_caches,
-            self.normalized_key_caches,
-            self.decay_caches,
-        ):
-            layer_state = (
-                state_flat
-                if state is state_ref
-                else state.as_strided(
-                    ((pages - 1) * (state.stride(0) // 128) + heads * 128, 128),
-                    (128, 1),
-                )
-            )
-            kernel(
-                key,
-                layer_state,
-                row_stride,
-                correction,
-                normalized_key,
-                decay,
-                page_ids,
-                plan_buffer,
-                batch,
-                pages,
-            )
-        return True
-
-    def prepare_tilelang_commit(self, *, register: bool = True) -> bool:
-        """Build the pointer table and kernel holder once per context."""
-        if self.tilelang_commit is None:
-            from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import KDACommitJitKernel
-
-            checkpoint = self.checkpoints[0]
-            correction = self.correction_caches[0]
-            if checkpoint.dtype != torch.float32 or correction.dtype != torch.float32:
-                return False
-            if checkpoint.shape[2:] != (128, 128) or checkpoint.stride()[1:] != (128 * 128, 128, 1):
-                return False
-            if (
-                not correction.is_contiguous()
-                or not self.normalized_key_caches[0].is_contiguous()
-                or not self.decay_caches[0].is_contiguous()
-            ):
-                return False
-            block_cap = min(64, get_vectorcore_num())
-            self.tilelang_commit = {
-                "kernel": KDACommitJitKernel(),
-                "plan_buffer": None,
-                "block_cap": block_cap,
-                "keys": {},
-            }
-            if register:
-                self.register_tilelang_commit_warmup()
-        return True
-
-    def register_tilelang_commit_warmup(self) -> None:
-        """Precompile the commit keys this context can launch."""
-        if self.tilelang_commit is None:
-            return
-        kernel = self.tilelang_commit["kernel"]
-        kernel.register_warmup(
-            tuple(self._tilelang_commit_key(stride) for stride in dict.fromkeys((1, self.spec_query_len)))
-        )
-
-    def _tilelang_commit_key(self, stride: int) -> Any:
-        from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import _layout_key
-
-        tilelang_commit = self.tilelang_commit
-        if stride not in tilelang_commit["keys"]:
-            tilelang_commit["keys"][stride] = _layout_key(
-                self.correction_caches[0].shape[0],
-                self.spec_query_len,
-                stride,
-                tilelang_commit["block_cap"],
-                heads=self.checkpoints[0].shape[1],
-            )
-        return tilelang_commit["keys"][stride]
-
     def commit(
         self,
         num_accepted_tokens: torch.Tensor,
@@ -1350,15 +1116,14 @@ class KDARecoverSSMCommitContext:
         )
         # After the convolution consumed the ungated lens.
         if staged and batch > 0:
-            replay.gate_commit(batch, request_indices, state_indices, align_mode)
-        if (
-            not align_mode
-            and HAS_TILELANG
-            and is_950()
-            and self._launch_tilelang_commit(batch, state_indices, record_rows)
-        ):
-            replay.staged = False
-            return
+            replay.gate_commit(batch, state_indices, align_mode)
+        if not align_mode and HAS_TILELANG and is_950():
+            from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import launch_tilelang_commit
+
+            if launch_tilelang_commit(self, batch, state_indices, record_rows):
+                if staged:
+                    replay.staged = False
+                return
 
         num_layers = len(self.checkpoints)
         state_ref = self.checkpoints[0]

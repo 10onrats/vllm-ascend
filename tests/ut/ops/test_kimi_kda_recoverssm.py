@@ -175,35 +175,3 @@ def test_commit_launches_for_request_records(monkeypatch):
     plan.assert_called_once()
     compact.assert_called_once()
     assert len(commit.calls) == 1
-
-
-def test_departure_fold_uses_staged_record_slot(monkeypatch):
-    monkeypatch.setattr(recoverssm, "HAS_TILELANG", True)
-    context = recoverssm.KDARecoverSSMCommitContext.create([make_layer()], spec_query_len=4, max_num_reqs=4)
-    plan, compact = Mock(), Mock()
-    commit = RecordingKernel()
-    monkeypatch.setattr(recoverssm, "prepare_commit_plan", plan)
-    monkeypatch.setattr(recoverssm, "compact_conv_state", compact)
-    monkeypatch.setattr(recoverssm, "_commit_kda_state_kernel", commit)
-    # A deferred step on request 0 wrote 2 accepted tokens to record slot 1
-    # (the request had moved to batch row 1), owning checkpoint 7.
-    replay = context.deferred_replay
-    replay.rows[1] = 1
-    replay.lens[1] = 2
-    replay.pending[1] = 2
-    replay.owner[1] = 7
-    replay.owner_slot[7] = 1
-    replay.request_states[0] = 7
-    replay.staged = False
-
-    replay.fold_departure(torch.tensor([0], dtype=torch.int32))
-
-    assert len(commit.calls) == 1
-    fold_lens = commit.calls[0][1][7]
-    record_rows = commit.calls[0][2]["record_rows_ptr"]
-    assert fold_lens.tolist() == [2]
-    assert record_rows.tolist() == [1]
-    assert replay.pending[1] == 0
-    assert replay.owner[1] == recoverssm.NULL_BLOCK_ID
-    assert replay.owner_slot[7] == tilelang_verify.NO_REPLAY_SLOT
-    assert replay.request_states[0] == tilelang_verify.NO_PENDING_STATE

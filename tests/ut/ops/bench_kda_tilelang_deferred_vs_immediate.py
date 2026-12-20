@@ -355,8 +355,8 @@ def build_case(
         with registry.activate():
             # The commit kernel's one-time TileLang build must sit inside the
             # active registry, or it compiles silently outside the progress bar.
-            context.prepare_tilelang_commit()
-            commit_key = context._tilelang_commit_key(indices.stride(0))
+            tilelang_verify.prepare_tilelang_commit(context)
+            commit_key = tilelang_verify._tilelang_commit_key(context, indices.stride(0))
             context.tilelang_commit["kernel"].register_warmup((commit_key,))
             tilelang_verify.register_kda_verify(
                 {str(index): layer for index, layer in enumerate(layers)}, keys=keys

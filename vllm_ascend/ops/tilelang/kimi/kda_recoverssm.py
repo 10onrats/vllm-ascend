@@ -23,6 +23,7 @@ from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
 from vllm_ascend.ops.triton.kda.recoverssm import KDARecoverSSMCommitContext
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify as _fallback_verify
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
 BETA_ALIGNMENT = 16  # BF16 MTE rows start on a 32-byte UB boundary.
 HEAD_DIM = 128
@@ -52,9 +53,6 @@ VERIFY_OWNER_ATTRIBUTE = "_ascend_tilelang_kda_verify"
 # The reverse map stores record slots, where 0 is valid. NULL_BLOCK_ID
 # cannot be its empty marker: upstream defines it as 0 for the state caches.
 NO_REPLAY_SLOT = -1
-# A request with no pending departure fold. NULL_BLOCK_ID is 0 upstream and
-# may be a real checkpoint slot, so it cannot mark "no state" here.
-NO_PENDING_STATE = -1
 
 
 def _probe_rows(window_size: int) -> int:
@@ -516,8 +514,13 @@ class KDADeferredReplay:
     its pending count and leaves its accepted tokens for the next verify,
     which folds them while it loads the checkpoint anyway. Only the fused
     verify honors the plan, so a step stages it only while ``ready`` holds;
-    the commit context applies it through ``stage``/``gate_commit`` and
-    ``fold_departure``.
+    the commit context applies it through ``stage``/``gate_commit``.
+
+    A request that leaves before its next verify takes its pending count
+    with it: nothing reads that checkpoint afterwards. A finished request's
+    state is freed, a preempted one is rebuilt by its prefill, which also
+    clears the slot's accounting, and a cached prefix block was written by
+    an eager row. vLLM's deferred RecoverSSM relies on the same property.
     """
 
     def __init__(self, context: KDARecoverSSMCommitContext):
@@ -533,10 +536,6 @@ class KDADeferredReplay:
         self.owner_slot = torch.full(
             (context.checkpoints[0].shape[0],), NO_REPLAY_SLOT, dtype=torch.int32, device=device
         )
-        # Checkpoint slot of each request's most recent deferred commit, so a
-        # departing request's pending fold can be flushed before its
-        # checkpoint is recycled. Keyed by request index.
-        self.request_states = torch.full((max_num_reqs,), NO_PENDING_STATE, dtype=torch.int32, device=device)
         self.rows = torch.arange(max_num_reqs, dtype=torch.int32, device=device)
         self.lens = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
         self.eager = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
@@ -626,7 +625,6 @@ class KDADeferredReplay:
     def gate_commit(
         self,
         batch: int,
-        request_indices: torch.Tensor | None,
         state_indices: torch.Tensor,
         align_mode: bool,
     ) -> None:
@@ -637,8 +635,6 @@ class KDADeferredReplay:
         folds the pending lens, then its commit folds its own.
         """
         context = self.context
-        if request_indices is None:
-            request_indices = self.row_ids
         # Eager rows (near a mamba block boundary) keep the commit path: the
         # fused replay's in-place writes miss the boundary snapshots.
         deferred = self.eager[:batch] == 0
@@ -647,13 +643,6 @@ class KDADeferredReplay:
         # record slot keeps writing there, not to its own request slot.
         slots = self.rows[:batch].to(torch.int64)
         states = state_indices[:batch].to(torch.int64)
-        requests = request_indices[:batch].to(torch.int64)
-        self.request_states[requests] = torch.where(
-            deferred,
-            states.to(torch.int32),
-            torch.full_like(states, NO_PENDING_STATE, dtype=torch.int32),
-        )
-
         self.pending[slots] = torch.where(
             deferred, context.commit_lens[:batch], torch.zeros_like(context.commit_lens[:batch])
         )
@@ -669,37 +658,131 @@ class KDADeferredReplay:
         else:
             context.commit_lens[:batch].masked_fill_(deferred, 0)
 
-    def fold_departure(self, request_indices: torch.Tensor) -> None:
-        """Fold the pending tokens of requests leaving the runner.
 
-        A deferred step leaves its accepted tokens in the verify records, to
-        be folded by the request's next verify. A request that finishes or is
-        preempted before that verify would lose them: its checkpoint may be
-        recycled or handed to another runner without ever passing through the
-        fused replay again. Fold them now, against the checkpoint the request
-        owns at departure, exactly as the next verify would have.
-        """
-        # The pending count lives on the record slot that wrote it. A request
-        # that moved to another batch row still owns the same checkpoint slot,
-        # so the reverse map finds that record slot wherever the row sits now.
-        requests = request_indices.to(torch.int64).clamp(min=0)
-        states = self.request_states[requests]
-        live = states >= 0
-        slots = self.owner_slot[states.clamp(min=0)]
-        owner_ok = live & (slots >= 0) & (self.owner[slots.clamp(min=0)] == states)
-        safe_slots = slots.clamp(min=0)
-        pending = torch.where(owner_ok, self.pending[safe_slots], torch.zeros_like(self.pending[safe_slots]))
-        self.context.fold_rows(states.clamp(min=0), safe_slots, pending)
-        self.pending[safe_slots] = torch.where(
-            owner_ok, torch.zeros_like(self.pending[safe_slots]), self.pending[safe_slots]
+def launch_tilelang_commit(
+    context: KDARecoverSSMCommitContext,
+    batch: int,
+    state_indices: torch.Tensor,
+    record_rows: torch.Tensor | None,
+) -> bool:
+    """Fold this step's accepted tokens with the TileLang commit kernel.
+
+    Returns False when the layout is unsupported so the caller keeps the
+    Triton commit. One launch per layer, mirroring the verify kernel's
+    interface: tensors are passed directly, no pointer tables.
+    ``record_rows`` selects each row's record slot; None reads each row
+    from its own slot.
+    """
+    if batch == 0 or context.spec_query_len > 8 or len(context.checkpoints) == 0:
+        return False
+    if not prepare_tilelang_commit(context):
+        return False
+    tilelang_commit = context.tilelang_commit
+    kernel = tilelang_commit["kernel"]
+    stride = state_indices.stride(0)
+    key = _tilelang_commit_key(context, stride)
+    if key.capacity < batch:
+        return False
+    if tilelang_commit["plan_buffer"] is None:
+        # The packed ABI checks the plan's shape against the capacity
+        # compiled into the key, which is the record cache's row count.
+        tilelang_commit["plan_buffer"] = torch.empty(
+            3, context.correction_caches[0].shape[0], dtype=torch.int32, device=state_indices.device
         )
-        self.owner[safe_slots] = torch.where(
-            owner_ok,
-            torch.full_like(safe_slots, NULL_BLOCK_ID, dtype=self.owner.dtype),
-            self.owner[safe_slots],
+        tilelang_commit["record_arange"] = torch.arange(
+            context.correction_caches[0].shape[0], dtype=torch.int32, device=state_indices.device
         )
-        self.owner_slot[states.clamp(min=0)] = torch.where(live, NO_REPLAY_SLOT, self.owner_slot[states.clamp(min=0)])
-        self.request_states[requests] = NO_PENDING_STATE
+    plan_buffer = tilelang_commit["plan_buffer"]
+    plan_buffer[0, :batch].copy_(context.commit_lens[:batch])
+    plan_buffer[1, :batch].copy_(context.final_state_indices[:batch])
+    if record_rows is None:
+        plan_buffer[2, :batch].copy_(tilelang_commit["record_arange"][:batch])
+    else:
+        plan_buffer[2, :batch].copy_(record_rows[:batch])
+    state_ref = context.checkpoints[0]
+    pages, heads = state_ref.shape[0], state_ref.shape[1]
+    row_stride = state_ref.stride(0) // 128
+    rows = (pages - 1) * row_stride + heads * 128
+    state_flat = state_ref.as_strided(
+        (rows, 128),
+        (128, 1),
+    )
+    page_ids = state_indices[:batch]
+    for state, correction, normalized_key, decay in zip(
+        context.checkpoints,
+        context.correction_caches,
+        context.normalized_key_caches,
+        context.decay_caches,
+    ):
+        layer_state = (
+            state_flat
+            if state is state_ref
+            else state.as_strided(
+                ((pages - 1) * (state.stride(0) // 128) + heads * 128, 128),
+                (128, 1),
+            )
+        )
+        kernel(
+            key,
+            layer_state,
+            row_stride,
+            correction,
+            normalized_key,
+            decay,
+            page_ids,
+            plan_buffer,
+            batch,
+            pages,
+        )
+    return True
+
+
+def prepare_tilelang_commit(context: KDARecoverSSMCommitContext, *, register: bool = True) -> bool:
+    """Build the kernel holder on ``context.tilelang_commit`` once per context."""
+    if context.tilelang_commit is None:
+        checkpoint = context.checkpoints[0]
+        correction = context.correction_caches[0]
+        if checkpoint.dtype != torch.float32 or correction.dtype != torch.float32:
+            return False
+        if checkpoint.shape[2:] != (128, 128) or checkpoint.stride()[1:] != (128 * 128, 128, 1):
+            return False
+        if (
+            not correction.is_contiguous()
+            or not context.normalized_key_caches[0].is_contiguous()
+            or not context.decay_caches[0].is_contiguous()
+        ):
+            return False
+        context.tilelang_commit = {
+            "kernel": KDACommitJitKernel(),
+            "plan_buffer": None,
+            "block_cap": min(64, get_vectorcore_num()),
+            "keys": {},
+        }
+        if register:
+            register_tilelang_commit_warmup(context)
+    return True
+
+
+def register_tilelang_commit_warmup(context: KDARecoverSSMCommitContext) -> None:
+    """Precompile the commit keys this context can launch."""
+    if context.tilelang_commit is None:
+        return
+    context.tilelang_commit["kernel"].register_warmup(
+        tuple(_tilelang_commit_key(context, stride) for stride in dict.fromkeys((1, context.spec_query_len)))
+    )
+
+
+def _tilelang_commit_key(context: KDARecoverSSMCommitContext, stride: int) -> Any:
+    tilelang_commit = context.tilelang_commit
+    if stride not in tilelang_commit["keys"]:
+        tilelang_commit["keys"][stride] = _layout_key(
+            context.correction_caches[0].shape[0],
+            context.spec_query_len,
+            stride,
+            tilelang_commit["block_cap"],
+            heads=context.checkpoints[0].shape[1],
+        )
+    return tilelang_commit["keys"][stride]
 
 
 def _register_commit_warmup(layers: Mapping[str, Any]) -> None:
@@ -707,9 +790,9 @@ def _register_commit_warmup(layers: Mapping[str, Any]) -> None:
     context = KDARecoverSSMCommitContext.find_for_layers(list(layers.values()))
     if context is None:
         return
-    if not context.prepare_tilelang_commit(register=False):
+    if not prepare_tilelang_commit(context, register=False):
         return
-    context.register_tilelang_commit_warmup()
+    register_tilelang_commit_warmup(context)
 
 
 def kda_recoverssm_verify(
