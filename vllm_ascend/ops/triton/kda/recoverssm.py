@@ -34,16 +34,14 @@ RECOVERSSM_VALUE_TILE = 64
 RECOVERSSM_VALUE_TILE_LARGE = 128
 RECOVERSSM_LARGE_TILE_MIN_PROGRAMS = 96
 
-# Live commit contexts. The fused verify finds a step's deferral plan by
-# looking its context up through the checkpoint a layer passes it.
+# Live commit contexts; the fused verify looks its step's plan up through
+# the checkpoint a layer passes it.
 _commit_contexts: list["KDARecoverSSMCommitContext"] = []
 
 
 def _layer_ref(layer: Any) -> Any:
     """Weak ref for the layer registry, or the layer itself when it cannot be
-    weakly referenced (the op unit tests build layers as ``SimpleNamespace``).
-    A serving layer is an ``nn.Module``, which supports weak references, so
-    production never takes the fallback and a retired layer stays collectable."""
+    weakly referenced (unit tests build layers as ``SimpleNamespace``)."""
     try:
         return weakref.ref(layer)
     except TypeError:
@@ -578,13 +576,9 @@ def kda_recoverssm_verify(
     normalized_key_cache: torch.Tensor,
     chunked_workspace: KDAChunkedVerifyWorkspace | None = None,
 ) -> torch.Tensor:
-    """Verify a KDA speculative window without modifying its checkpoint.
-
-    Request ``b`` writes its verify records to row ``b`` of the record
-    caches. Routing records through request slots and folding the previous
-    step's accepted tokens inside the verify is the TileLang fused kernel's
-    job (``vllm_ascend.ops.tilelang.kimi.kda_recoverssm``).
-    """
+    """Verify a KDA speculative window without modifying its checkpoint;
+    request ``b`` writes its records to row ``b``. Record routing and the
+    deferred fold belong to the TileLang fused kernel."""
     if q.ndim != 4 or q.shape[0] != 1:
         raise ValueError("KDA RecoverSSM q must have shape [1, tokens, heads, dim]")
     _, total_tokens, num_heads, key_dim = q.shape
@@ -787,18 +781,12 @@ class KDARecoverSSMCommitContext:
     spec_query_len: int
     conv_dim_stride: int | None
     cache_bindings: tuple[tuple[torch.Tensor, ...], ...]
-    # Refs to the bound layers: a rebuilt context supersedes the previous one
-    # for the same layer objects, and a context whose layers are gone is
-    # dropped instead of pinning their retired device tensors. Each entry is a
-    # weakref, or the layer itself when it cannot be weakly referenced.
+    # Weak refs to the bound layers, so a context whose layers are gone is
+    # dropped instead of pinning their retired device tensors.
     layer_refs: tuple[Any, ...]
-    # Opaque TileLang commit holder (kernel, plan buffer, keys), filled
-    # lazily by the TileLang module on the first non-aligned step.
+    # Opaque TileLang commit holder, filled lazily by the TileLang module.
     tilelang_commit: Any | None = None
     # The TileLang fused verify's deferral plan, or None without TileLang.
-    # ``commit`` applies a staged plan through two generic hooks: the plan
-    # books and masks the deferred rows, and the records it routed are read
-    # back from their rows.
     deferred_replay: Any | None = None
 
     def is_bound_to(self, layers: Sequence[Any]) -> bool:
@@ -838,12 +826,8 @@ class KDARecoverSSMCommitContext:
 
     def superseded_by(self, new_refs: Sequence[Any]) -> bool:
         """True when a context built for ``new_refs`` replaces this one: the
-        bound layers are gone, or they are exactly the same objects.
-
-        ``is_bound_to`` cannot answer this. It compares tensor identity, so a
-        rebuilt context whose caches were replaced does not match the old one
-        and the old one would stay registered, holding the retired tensors.
-        """
+        bound layers are gone, or they are exactly the same objects (tensor
+        identity cannot tell, since a rebuilt context may replace caches)."""
         bound = [self._deref(ref) for ref in self.layer_refs]
         if any(layer is None for layer in bound):
             return True
@@ -1016,13 +1000,10 @@ class KDARecoverSSMCommitContext:
             layer_refs=tuple(_layer_ref(layer) for layer in layers),
         )
         if HAS_TILELANG:
-            # The fused verify owns the deferral plan; the context only applies it.
+            # The fused verify owns the plan; the context only applies it.
             from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import KDADeferredReplay
 
             context.deferred_replay = KDADeferredReplay(context)
-        # A context rebuilt for the same layer objects supersedes the previous
-        # one whether or not its caches were replaced; a context whose layers
-        # are gone is dropped too.
         layers_seq = list(layers)
         new_refs = tuple(_layer_ref(layer) for layer in layers_seq)
         _commit_contexts[:] = [
@@ -1092,9 +1073,8 @@ class KDARecoverSSMCommitContext:
             mamba_block_size=mamba_block_size,
         )
         align_mode = block_table is not None
-        # A plan the builder staged for this step defers its rows, and the
-        # verify wrote their records to the rows it routed; the commit reads
-        # them from there. Unstaged steps always take the stock path.
+        # A staged plan defers its rows, whose records the verify wrote to the
+        # routed rows; the commit reads them from there.
         replay = self.deferred_replay
         staged = replay is not None and replay.staged
         record_rows = replay.rows[:batch] if staged else None
@@ -1114,7 +1094,7 @@ class KDARecoverSSMCommitContext:
             dim_stride=self.conv_dim_stride,
             null_block_id=NULL_BLOCK_ID,
         )
-        # After the convolution consumed the ungated lens.
+        # The convolution must consume the ungated lens first.
         if staged and batch > 0:
             replay.gate_commit(batch, state_indices, align_mode)
         if not align_mode and HAS_TILELANG and is_950():

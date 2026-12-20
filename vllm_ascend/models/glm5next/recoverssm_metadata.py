@@ -86,13 +86,9 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
         return metadata
 
     def _stage_deferred_replay(self, m, metadata, num_decode_draft_tokens_cpu):
-        """Stage the fused-replay plan the captured verify folds in place.
-
-        A prefilling row builds its state from scratch (a newcomer, resume or
-        recompute), so its request slot's leftover deferral belongs to a
-        departed request and is dropped; continuous decodes never prefill, so
-        a merely starved request keeps its pending count.
-        """
+        """Stage the plan the fused verify folds in place. A prefilling row
+        rebuilds its state, so its leftover deferral is dropped; a merely
+        starved request never prefills and keeps its pending count."""
         commit = metadata.recoverssm_commit
         if commit is None:
             return
@@ -101,9 +97,8 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
         if replay is None:
             return
         if m.is_prefilling is not None and bool(m.is_prefilling.any()):
-            # A rebuilt state keeps its checkpoint slot, so the accounting is
-            # cleared by that slot: the request that left the pending count
-            # may already be gone, and a newcomer must not inherit it.
+            # A rebuilt state keeps its checkpoint slot, so clear the accounting
+            # by slot: a newcomer must not inherit the departed owner's count.
             if get_mamba_cache_mode(self.vllm_config.cache_config) == "align":
                 state_table = self.mamba_aligned_state_indices
             else:
@@ -113,8 +108,7 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
             prefill_rows = m.is_prefilling.nonzero(as_tuple=True)[0]
             state_slots = state_table[prefill_rows.to(state_table.device), 0]
             replay.clear_request_slots(state_slots)
-        # Only the fused verify folds a staged plan, so a step may only defer
-        # when every layer's fused verify will run.
+        # Only the fused verify folds a staged plan.
         if not replay.ready:
             return
         eager = self._eager_boundary_mask(m, metadata, num_decode_draft_tokens_cpu)
@@ -126,14 +120,9 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
         )
 
     def _eager_boundary_mask(self, m, metadata, num_decode_draft_tokens_cpu):
-        """Rows that must fold on the commit path instead of deferring.
-
-        With prefix caching, the fused replay folds in place and writes no
-        boundary snapshot, so rows whose window may reach a mamba block
-        boundary — through the next step, with a margin for rejected drafts —
-        keep the stock commit. Ported from vLLM main's deferred RecoverSSM
-        (`recoverssm/state.py`).
-        """
+        """Rows near a mamba block boundary keep the stock commit: the fused
+        replay folds in place and writes no boundary snapshot. Ported from
+        vLLM main's deferred RecoverSSM (`recoverssm/state.py`)."""
         if not self.vllm_config.cache_config.enable_prefix_caching:
             return None
         num_spec = metadata.num_spec_decodes
@@ -151,8 +140,7 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
         masks &= query_lens <= self.num_spec + 1
         spec_rows = masks.nonzero(as_tuple=True)[0]
         if upper is None or spec_rows.numel() != num_spec:
-            # Without a host upper bound (or if the row selection disagrees
-            # with the commit plan's) conservatively keep every row eager.
+            # Without a host upper bound, keep every row eager.
             near = torch.ones(num_spec, dtype=torch.bool)
         else:
             end = upper[spec_rows].to(torch.int64)
