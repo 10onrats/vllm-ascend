@@ -28,7 +28,7 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 BETA_ALIGNMENT = 16  # BF16 MTE rows start on a 32-byte UB boundary.
 HEAD_DIM = 128
 PROBE_ROWS = 16  # A Cube projection tile holds both Q and K probes for up to eight tokens.
-SIMT_THREADS = 128
+SIMT_THREADS = 256
 # The checkpoint streams GM->UB->GM in FOLD_ROWS-row windows. Four windows
 # cover a task, and two task slots (four buffers) rotate so a load only waits
 # for the writeback of the task two iterations back. A task folds its windows
