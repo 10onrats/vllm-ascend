@@ -5,7 +5,7 @@
 200 cases at the default window of 4 sweep batch (1 to 512), layers (1 to 23)
 and the per-rank head counts Kimi and GLM serve under TP 1/2/4/8, plus per-step
 acceptance counts and the numerical range of every input, while staying
-inside the operator's supported layout: square 128x128 heads, window 2 to 8,
+inside the operator's supported layout: square 128x128 heads, window 2 to 9,
 bf16 activations, fp32 checkpoint and record caches, decay in [0, 1) and the
 bounded-gate serving ranges the framework feeds the kernel. Every other
 supported window repeats a 40-case sample of the same sweep, because the
@@ -45,7 +45,7 @@ pytestmark = [
 
 HEAD_DIM = 128
 DEFAULT_WINDOW = 4
-WINDOWS = (2, 3, 5, 6, 7, 8)
+WINDOWS = (2, 3, 5, 6, 7, 8, 9)
 STEPS = 3
 BATCHES = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512)
 # Kimi serves 96 heads and GLM 64; the pool is their per-rank counts under

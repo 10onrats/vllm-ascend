@@ -45,7 +45,7 @@ from vllm_ascend.ops.triton.kda import recoverssm as triton_recoverssm  # noqa: 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--heads", type=int, default=96, help="KDA head count")
-    parser.add_argument("--window", type=int, default=4, choices=range(2, 9), help="speculative window")
+    parser.add_argument("--window", type=int, default=4, choices=range(2, 10), help="speculative window")
     parser.add_argument("--batch", type=int, default=3, help="requests in the timed case")
     parser.add_argument("--pairs", type=int, default=20, help="order-balanced execution pairs")
     parser.add_argument("--settle", type=float, default=5.0, help="seconds of sustained steps before timing")

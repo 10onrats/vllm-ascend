@@ -39,11 +39,28 @@ MAX_VERIFY_HEADS = 128  # Bound the beta staging buffers for the model-specific 
 # The verify window is the speculative query length, so it covers draft
 # lengths 0..MAX_VERIFY_WINDOW - 1. The fused kernel's UB staging grows with
 # it; the commit gate below must stay in sync with what actually compiles.
-# Window eight fills the 16-row probe tile (both Q and K probes); a larger
-# window needs a second Cube projection tile and its Gram/Solve layout.
-MAX_VERIFY_WINDOW = 8
+# Windows up to eight fill one 16-row Cube probe tile (both Q and K probes);
+# window nine doubles the tile to 32 rows and pads the Gram/Solve tables (see
+# _probe_rows and _gram_strides). A larger window would need its UB budget
+# and solve register pressure re-validated before the gate admits it.
+MAX_VERIFY_WINDOW = 9
 MAX_INDEX = torch.iinfo(torch.int32).max
 VERIFY_OWNER_ATTRIBUTE = "_ascend_tilelang_kda_verify"
+
+
+def _probe_rows(window_size: int) -> int:
+    """Cube GEMM M tile: the 2 * window live probe rows padded to a 16-row multiple."""
+    return 16 if 2 * window_size <= PROBE_ROWS else 2 * PROBE_ROWS
+
+
+def _gram_strides(window_size: int) -> tuple[int, int]:
+    """Row pitch of the two half-Gram pair tables and of the two diagonal tables.
+
+    Both tables hold one copy per HEAD_DIM half, and the solve adds the two
+    copies elementwise, so the pitch only has to fit the window's entries.
+    """
+    pairs = window_size * (window_size - 1) // 2
+    return max(32, (pairs + 7) // 8 * 8), max(8, (window_size + 7) // 8 * 8)
 
 
 @dataclass(frozen=True)
@@ -169,14 +186,17 @@ class KDAParallelVerify:
         return self._output_buffer()[:, : value.shape[1]]
 
     def _workspace(self) -> tuple[torch.Tensor, torch.Tensor]:
-        shape = (self.cube_cores * VERIFY_SUBCORES, VERIFY_SLOTS, PROBE_ROWS, HEAD_DIM)
+        # The kernel ABI fixes the tile's row count, so a window that doubles
+        # the probe tile gets its own persistent workspace.
+        rows = _probe_rows(self.window)
+        shape = (self.cube_cores * VERIFY_SUBCORES, VERIFY_SLOTS, rows, HEAD_DIM)
 
         def allocate():
             probes = torch.empty(shape, dtype=torch.float32, device=self.device)
             return probes, torch.empty_like(probes)
 
         return current_workspace_manager().get_persistent_resource(
-            ("ascend_kda_verify", self.device, self.cube_cores), allocate
+            ("ascend_kda_verify", self.device, self.cube_cores, rows), allocate
         )
 
     def _replay_placeholder(self) -> torch.Tensor:
@@ -730,6 +750,7 @@ def _make_preprocess_source(window_size: int, use_lower_bound: bool) -> str:
 
 def _make_gram_source(window_size: int) -> str:
     """Zero-vexp register-resident intra-window Gram via backward step-decay products."""
+    pair_stride, diag_stride = _gram_strides(window_size)
     lines = [
         "{",
         "  __ubuf__ float* dp = (__ubuf__ float*)G_ub.data();",
@@ -740,8 +761,8 @@ def _make_gram_source(window_size: int) -> str:
         "  __ubuf__ float* dqp = (__ubuf__ float*)diag.data();",
     ]
     for half_idx, h_off in enumerate((0, 64)):
-        pair_base = half_idx * 32
-        diag_base = half_idx * 8
+        pair_base = half_idx * pair_stride
+        diag_base = half_idx * diag_stride
         lines.append("  __VEC_SCOPE__ {")
         lines.append("    auto pg32 = pset_b32(PAT_ALL);")
         lines.append("    uint32_t one = 1;")
@@ -782,7 +803,21 @@ def _make_gram_source(window_size: int) -> str:
 
 
 def _make_correction_solve_source(window_size: int) -> str:
+    """Lower-triangular correction solve and verify output for one task.
+
+    vc[t] = beta[t] * (v[t] - Y_k[t] + sum_{s<t} akk[t][s] * vc[s]) and
+    o[t] = Y_q[t] + sum_{s<t} aqk[t][s] * vc[s] + diag[t] * vc[t], with the two
+    HEAD_DIM halves of each Gram table summed on the scalar side first.
+    """
     n_pairs = window_size * (window_size - 1) // 2
+    pair_stride, diag_stride = _gram_strides(window_size)
+    # Past eight tokens the solve gets one vector scope per token. The single
+    # unrolled scope references 2 * n_pairs + 2 * window scalar table entries;
+    # at window nine (90 entries) the vector core feeds the later vaxpy
+    # instructions wrong scalars even though the tables in UB are correct.
+    # A per-token scope references at most 2 * window entries and re-reads
+    # the earlier corrections from c_ub.
+    per_token_scopes = window_size > PROBE_ROWS // 2
     lines = [
         "{",
         "  __ubuf__ float* akkp = (__ubuf__ float*)akk.data();",
@@ -792,9 +827,9 @@ def _make_correction_solve_source(window_size: int) -> str:
         f"  float akk_s[{n_pairs}], aqk_s[{n_pairs}], dq_s[{window_size}], b_s[{window_size}];",
         "#pragma unroll",
         f"  for (int i = 0; i < {n_pairs}; ++i) {{ "
-        "akk_s[i] = -(akkp[i] + akkp[32 + i]); aqk_s[i] = aqkp[i] + aqkp[32 + i]; }",
+        f"akk_s[i] = -(akkp[i] + akkp[{pair_stride} + i]); aqk_s[i] = aqkp[i] + aqkp[{pair_stride} + i]; }}",
         "#pragma unroll",
-        f"  for (int t = 0; t < {window_size}; ++t) {{ dq_s[t] = dqp[t] + dqp[8 + t]; b_s[t] = bp[t]; }}",
+        f"  for (int t = 0; t < {window_size}; ++t) {{ dq_s[t] = dqp[t] + dqp[{diag_stride} + t]; b_s[t] = bp[t]; }}",
         "  __ubuf__ float* vfp = (__ubuf__ float*)v_f.data();",
         "  __ubuf__ float* yp = (__ubuf__ float*)Y_ub.data();",
         "  __ubuf__ float* cp = (__ubuf__ float*)c_ub.data();",
@@ -802,28 +837,53 @@ def _make_correction_solve_source(window_size: int) -> str:
     ]
     c_decls = ", ".join(f"vc{t}" for t in range(window_size))
     for h_off in (0, 64):
-        lines.append("  __VEC_SCOPE__ {")
-        lines.append("    auto pg32 = pset_b32(PAT_ALL);")
-        lines.append(f"    pto::RegTensor<float> {c_decls};")
-        lines.append("    pto::RegTensor<float> vv, vp, vo;")
-        base = 0
-        for t in range(window_size):
-            off = t * 128 + h_off
-            y_q_off = (window_size + t) * 128 + h_off
-            lines.append(f"    vlds(vv, vfp, {off}, NORM);")
-            lines.append(f"    vlds(vp, yp, {off}, NORM);")
-            lines.append(f"    vsub(vc{t}, vv, vp, pg32, MODE_ZEROING);")
-            for s in range(t):
-                lines.append(f"    vaxpy(vc{t}, vc{s}, akk_s[{base + s}], pg32);")
-            lines.append(f"    vmuls(vc{t}, vc{t}, b_s[{t}], pg32, MODE_ZEROING);")
-            lines.append(f"    vsts(vc{t}, cp, {off}, NORM_B32, pg32);")
-            lines.append(f"    vlds(vo, yp, {y_q_off}, NORM);")
-            for s in range(t):
-                lines.append(f"    vaxpy(vo, vc{s}, aqk_s[{base + s}], pg32);")
-            lines.append(f"    vaxpy(vo, vc{t}, dq_s[{t}], pg32);")
-            lines.append(f"    vsts(vo, op, {off}, NORM_B32, pg32);")
-            base += t
-        lines.append("  }")
+        if per_token_scopes:
+            base = 0
+            for t in range(window_size):
+                off = t * 128 + h_off
+                y_q_off = (window_size + t) * 128 + h_off
+                lines.append("  __VEC_SCOPE__ {")
+                lines.append("    auto pg32 = pset_b32(PAT_ALL);")
+                lines.append(f"    pto::RegTensor<float> vc{t}, vv, vp, vo, vs;")
+                lines.append(f"    vlds(vv, vfp, {off}, NORM);")
+                lines.append(f"    vlds(vp, yp, {off}, NORM);")
+                lines.append(f"    vsub(vc{t}, vv, vp, pg32, MODE_ZEROING);")
+                for s in range(t):
+                    lines.append(f"    vlds(vs, cp, {s * 128 + h_off}, NORM);")
+                    lines.append(f"    vaxpy(vc{t}, vs, akk_s[{base + s}], pg32);")
+                lines.append(f"    vmuls(vc{t}, vc{t}, b_s[{t}], pg32, MODE_ZEROING);")
+                lines.append(f"    vsts(vc{t}, cp, {off}, NORM_B32, pg32);")
+                lines.append(f"    vlds(vo, yp, {y_q_off}, NORM);")
+                for s in range(t):
+                    lines.append(f"    vlds(vs, cp, {s * 128 + h_off}, NORM);")
+                    lines.append(f"    vaxpy(vo, vs, aqk_s[{base + s}], pg32);")
+                lines.append(f"    vaxpy(vo, vc{t}, dq_s[{t}], pg32);")
+                lines.append(f"    vsts(vo, op, {off}, NORM_B32, pg32);")
+                lines.append("  }")
+                base += t
+        else:
+            lines.append("  __VEC_SCOPE__ {")
+            lines.append("    auto pg32 = pset_b32(PAT_ALL);")
+            lines.append(f"    pto::RegTensor<float> {c_decls};")
+            lines.append("    pto::RegTensor<float> vv, vp, vo;")
+            base = 0
+            for t in range(window_size):
+                off = t * 128 + h_off
+                y_q_off = (window_size + t) * 128 + h_off
+                lines.append(f"    vlds(vv, vfp, {off}, NORM);")
+                lines.append(f"    vlds(vp, yp, {off}, NORM);")
+                lines.append(f"    vsub(vc{t}, vv, vp, pg32, MODE_ZEROING);")
+                for s in range(t):
+                    lines.append(f"    vaxpy(vc{t}, vc{s}, akk_s[{base + s}], pg32);")
+                lines.append(f"    vmuls(vc{t}, vc{t}, b_s[{t}], pg32, MODE_ZEROING);")
+                lines.append(f"    vsts(vc{t}, cp, {off}, NORM_B32, pg32);")
+                lines.append(f"    vlds(vo, yp, {y_q_off}, NORM);")
+                for s in range(t):
+                    lines.append(f"    vaxpy(vo, vc{s}, aqk_s[{base + s}], pg32);")
+                lines.append(f"    vaxpy(vo, vc{t}, dq_s[{t}], pg32);")
+                lines.append(f"    vsts(vo, op, {off}, NORM_B32, pg32);")
+                base += t
+            lines.append("  }")
     lines.append("}")
     return "\n".join(lines)
 
@@ -1002,7 +1062,7 @@ def _make_push_source(window_size: int) -> str:
     n in place, stores t1[p][i] = P[i] . n[p], and scales P by D.
     """
     # Only the 2 * window_size live probe rows take part; the GEMM pads the
-    # tile out to PROBE_ROWS with zeros that must stay zero.
+    # tile out to its 16-row multiple with zeros that must stay zero.
     probe_rows = 2 * window_size
     # Rows are padded to 32 bytes so the apply's per-row vector load of the
     # transposed table stays aligned for every window size.
@@ -1060,36 +1120,49 @@ def _make_push_source(window_size: int) -> str:
             "  vdup(vz, 0.0f, pg32, MODE_ZEROING);",
         ]
     )
+    # Window nine doubles the probe tile, and unrolling its row loop would
+    # emit 162 copies of the dot-product body. Past the 16-row tile the loop
+    # stays rolled and computes its row offsets at runtime.
+    rolled_rows = probe_rows > PROBE_ROWS
+
+    def row_offset(r, pitch):
+        return f"r * {pitch}" if rolled_rows else str(r * pitch)
+
+    def dot_rows(r):
+        return [
+            f"    vlds(vp0, Pp, {row_offset(r, HEAD_DIM)}, NORM);",
+            f"    vlds(vp1, Pp, {row_offset(r, HEAD_DIM)} + 64, NORM);",
+            "    vmul(vt0, vp0, vn0, pg32, MODE_ZEROING);",
+            "    vmul(vt1, vp1, vn1, pg32, MODE_ZEROING);",
+            # The dot product sums every column, so the two half products
+            # can be added lane-wise before a single reduction. That keeps
+            # the half-and-half add on the V pipe instead of a Scalar loop
+            # over the scratch buffer, which serialized on UB->Scalar latency.
+            "    vadd(vt0, vt0, vt1, pg32, MODE_ZEROING);",
+            "    vcadd(vs0, vt0, pg32, MODE_ZEROING);",
+            f"    vsts(vs0, tp, {row_offset(r, t1_row)} + {pos}, ONEPT_B32, pg1);",
+        ]
+
     for pos in range(window_size):
         off = pos * HEAD_DIM
         lines.extend(
             [f"  if (fold_len > {pos}) {{", f"    vlds(vn0, np, {off}, NORM);", f"    vlds(vn1, np, {off + 64}, NORM);"]
         )
-        for r in range(probe_rows):
-            prow = r * HEAD_DIM
-            lines.extend(
-                [
-                    f"    vlds(vp0, Pp, {prow}, NORM);",
-                    f"    vlds(vp1, Pp, {prow + 64}, NORM);",
-                    "    vmul(vt0, vp0, vn0, pg32, MODE_ZEROING);",
-                    "    vmul(vt1, vp1, vn1, pg32, MODE_ZEROING);",
-                    # The dot product sums every column, so the two half
-                    # products can be added lane-wise before a single
-                    # reduction. That keeps the half-and-half add on the V
-                    # pipe instead of a Scalar loop over the scratch buffer,
-                    # which serialized on UB->Scalar latency.
-                    "    vadd(vt0, vt0, vt1, pg32, MODE_ZEROING);",
-                    "    vcadd(vs0, vt0, pg32, MODE_ZEROING);",
-                    f"    vsts(vs0, tp, {r * t1_row + pos}, ONEPT_B32, pg1);",
-                ]
-            )
-        lines.extend(
-            [
-                "  } else {",
-                *[f"    vsts(vz, tp, {r * t1_row + pos}, ONEPT_B32, pg1);" for r in range(probe_rows)],
-                "  }",
-            ]
-        )
+        if rolled_rows:
+            lines.append(f"    for (uint16_t r = 0; r < {probe_rows}; ++r) {{")
+            lines.extend(dot_rows(0))
+            lines.append("    }")
+        else:
+            for r in range(probe_rows):
+                lines.extend(dot_rows(r))
+        lines.append("  } else {")
+        if rolled_rows:
+            lines.append(f"    for (uint16_t r = 0; r < {probe_rows}; ++r) {{")
+            lines.append(f"      vsts(vz, tp, r * {t1_row} + {pos}, ONEPT_B32, pg1);")
+            lines.append("    }")
+        else:
+            lines.extend(f"    vsts(vz, tp, {r * t1_row + pos}, ONEPT_B32, pg1);" for r in range(probe_rows))
+        lines.append("  }")
     lines.extend(
         [
             "}",
@@ -1194,6 +1267,9 @@ def _make_kda_verify_kernel(
     record_capacity: int = 0,
 ):
     import tilelang.ascend.language as T
+
+    probe_rows = _probe_rows(window_size)
+    pair_stride, diag_stride = _gram_strides(window_size)
 
     @T.macro
     def _cast(dst, src, count):
@@ -1466,8 +1542,8 @@ def _make_kda_verify_kernel(
         normalized_key_ptr: T.Tensor((record_rows, num_heads, window_size, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
         query_start_ptr: T.Tensor((batch_size + 1,), "int32"),  # type: ignore[valid-type]
         state_indices_ptr: T.StridedTensor((batch_size,), (index_stride,), "int32"),  # type: ignore[valid-type]
-        probe_workspace_ptr: T.Tensor((actual_aic * 2, 2, PROBE_ROWS, HEAD_DIM), "float32"),  # type: ignore[valid-type]
-        projection_workspace_ptr: T.Tensor((actual_aic * 2, 2, PROBE_ROWS, HEAD_DIM), "float32"),  # type: ignore[valid-type]
+        probe_workspace_ptr: T.Tensor((actual_aic * 2, 2, probe_rows, HEAD_DIM), "float32"),  # type: ignore[valid-type]
+        projection_workspace_ptr: T.Tensor((actual_aic * 2, 2, probe_rows, HEAD_DIM), "float32"),  # type: ignore[valid-type]
         replay_rows_ptr: T.StridedTensor((batch_size,), (1,), "int32"),  # type: ignore[valid-type]
         replay_lens_ptr: T.StridedTensor((batch_size,), (1,), "int32"),  # type: ignore[valid-type]
         lower_bound: T.float32,
@@ -1476,14 +1552,14 @@ def _make_kda_verify_kernel(
         with T.Kernel(actual_aic) as cube_id:
             # Four L1 checkpoints prefetch two pairs ahead; two slots carry P/Y.
             T.import_source(source)
-            P_l1_0 = T.alloc_l1((PROBE_ROWS, HEAD_DIM), "float32")
-            P_l1_1 = T.alloc_l1((PROBE_ROWS, HEAD_DIM), "float32")
+            P_l1_0 = T.alloc_l1((probe_rows, HEAD_DIM), "float32")
+            P_l1_1 = T.alloc_l1((probe_rows, HEAD_DIM), "float32")
             S_l1_0 = T.alloc_l1((HEAD_DIM, HEAD_DIM), "float32")
             S_l1_1 = T.alloc_l1((HEAD_DIM, HEAD_DIM), "float32")
             S_l1_2 = T.alloc_l1((HEAD_DIM, HEAD_DIM), "float32")
             S_l1_3 = T.alloc_l1((HEAD_DIM, HEAD_DIM), "float32")
-            Y_l0_0 = T.alloc_l0c((PROBE_ROWS, HEAD_DIM), "float32")
-            Y_l0_1 = T.alloc_l0c((PROBE_ROWS, HEAD_DIM), "float32")
+            Y_l0_0 = T.alloc_l0c((probe_rows, HEAD_DIM), "float32")
+            Y_l0_1 = T.alloc_l0c((probe_rows, HEAD_DIM), "float32")
             a_all_ub = T.alloc_shared((scalar_pitch,), "float32")
             a_exp_all_ub = T.alloc_shared((scalar_pitch,), "float32")
             beta_b_bf = T.alloc_shared((window_size, scalar_pitch), "bfloat16")
@@ -1510,16 +1586,16 @@ def _make_kda_verify_kernel(
             v_f_1 = T.alloc_shared((window_size, HEAD_DIM), "float32")
             g_raw = T.alloc_shared((window_size, HEAD_DIM), "float32")
             G_ub = T.alloc_shared((window_size, HEAD_DIM), "float32")
-            P_ub = T.alloc_shared((PROBE_ROWS, HEAD_DIM), "float32")
-            Y_ub = T.alloc_shared((PROBE_ROWS, HEAD_DIM), "float32")
+            P_ub = T.alloc_shared((probe_rows, HEAD_DIM), "float32")
+            Y_ub = T.alloc_shared((probe_rows, HEAD_DIM), "float32")
             c_ub = T.alloc_shared((window_size, HEAD_DIM), "float32")
             o_ub = T.alloc_shared((window_size, HEAD_DIM), "float32")
-            akk_0 = T.alloc_shared((64,), "float32")
-            aqk_0 = T.alloc_shared((64,), "float32")
-            diag_0 = T.alloc_shared((16,), "float32")
-            akk_1 = T.alloc_shared((64,), "float32")
-            aqk_1 = T.alloc_shared((64,), "float32")
-            diag_1 = T.alloc_shared((16,), "float32")
+            akk_0 = T.alloc_shared((2 * pair_stride,), "float32")
+            aqk_0 = T.alloc_shared((2 * pair_stride,), "float32")
+            diag_0 = T.alloc_shared((2 * diag_stride,), "float32")
+            akk_1 = T.alloc_shared((2 * pair_stride,), "float32")
+            aqk_1 = T.alloc_shared((2 * pair_stride,), "float32")
+            diag_1 = T.alloc_shared((2 * diag_stride,), "float32")
             beta_cur = T.alloc_shared((16,), "float32")
             decay_bf = T.alloc_shared((window_size, HEAD_DIM), "bfloat16")
             key_bf = T.alloc_shared((window_size, HEAD_DIM), "bfloat16")
@@ -1641,10 +1717,10 @@ def _make_kda_verify_kernel(
                     else:
                         T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 1)
                     if valid0:
-                        T.copy(probe_workspace_ptr[cube_id * 2, buffer_slot, 0:PROBE_ROWS, 0:HEAD_DIM], P_l1_0)
+                        T.copy(probe_workspace_ptr[cube_id * 2, buffer_slot, 0:probe_rows, 0:HEAD_DIM], P_l1_0)
                         T.ascend_set_flag("MTE2_MTE1", 0)
                     if valid1:
-                        T.copy(probe_workspace_ptr[cube_id * 2 + 1, buffer_slot, 0:PROBE_ROWS, 0:HEAD_DIM], P_l1_1)
+                        T.copy(probe_workspace_ptr[cube_id * 2 + 1, buffer_slot, 0:probe_rows, 0:HEAD_DIM], P_l1_1)
                         T.ascend_set_flag("MTE2_MTE1", 1)
                     if valid0:
                         T.ascend_wait_flag("MTE2_MTE1", 0)
@@ -1681,7 +1757,7 @@ def _make_kda_verify_kernel(
                             )
                     if valid0:
                         T.ascend_wait_flag("M_FIX", 0)
-                        T.copy(Y_l0_0, projection_workspace_ptr[cube_id * 2, buffer_slot, 0:PROBE_ROWS, 0:HEAD_DIM])
+                        T.copy(Y_l0_0, projection_workspace_ptr[cube_id * 2, buffer_slot, 0:probe_rows, 0:HEAD_DIM])
                         T.ascend_set_flag("FIX_M", 0)
                     if valid1:
                         T.ascend_wait_flag("MTE2_MTE1", 1)
@@ -1722,7 +1798,7 @@ def _make_kda_verify_kernel(
                             T.ascend_cross_core_set_flag(2, "PIPE_MTE2", 6)
                     if valid1:
                         T.ascend_wait_flag("M_FIX", 1)
-                        T.copy(Y_l0_1, projection_workspace_ptr[cube_id * 2 + 1, buffer_slot, 0:PROBE_ROWS, 0:HEAD_DIM])
+                        T.copy(Y_l0_1, projection_workspace_ptr[cube_id * 2 + 1, buffer_slot, 0:probe_rows, 0:HEAD_DIM])
                         T.ascend_set_flag("FIX_M", 1)
                     if buffer_slot == 0:
                         T.ascend_cross_core_set_flag(2, "PIPE_FIX", 2)
@@ -1755,7 +1831,7 @@ def _make_kda_verify_kernel(
                     T.ascend_wait_flag("V_MTE2", 5)
                 T.copy(a_log_ptr[0:num_heads], a_all_ub[0:num_heads])
                 T.ascend_set_flag("MTE2_V", 3)
-                if window_size < 8:
+                if 2 * window_size < probe_rows:
                     _fill(P_ub, T.float32(0.0))
                 T.ascend_set_flag("V_MTE2", 0)
                 T.ascend_set_flag("V_MTE2", 2)
@@ -2145,7 +2221,7 @@ def _make_kda_verify_kernel(
                                 T.ascend_wait_flag("V_MTE3", 1)
                                 T.copy(
                                     P_ub,
-                                    probe_workspace_ptr[cube_id * 2 + vector_id, cur_slot, 0:PROBE_ROWS, 0:HEAD_DIM],
+                                    probe_workspace_ptr[cube_id * 2 + vector_id, cur_slot, 0:probe_rows, 0:HEAD_DIM],
                                 )
                                 T.ascend_set_flag("MTE3_V", 1)
                                 if cur_slot == 0:
@@ -2258,7 +2334,7 @@ def _make_kda_verify_kernel(
                                 T.ascend_wait_flag("V_MTE2", 1)
                                 T.copy(
                                     projection_workspace_ptr[
-                                        cube_id * 2 + vector_id, prev_slot, 0:PROBE_ROWS, 0:HEAD_DIM
+                                        cube_id * 2 + vector_id, prev_slot, 0:probe_rows, 0:HEAD_DIM
                                     ],
                                     Y_ub,
                                 )
