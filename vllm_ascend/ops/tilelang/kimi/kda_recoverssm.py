@@ -7,6 +7,7 @@ and the TileLang commit that folds eager (non-replayed) rows."""
 # Evaluate PrimFunc annotations in factory scope so dynamic buffer extents
 # remain available to TileLang; postponed annotations lose those local names.
 
+import linecache
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from importlib.util import find_spec
@@ -641,9 +642,9 @@ def launch_tilelang_commit(
     state_indices: torch.Tensor,
     record_rows: torch.Tensor | None,
 ) -> bool:
-    """Fold this step's accepted tokens with the TileLang commit kernel, one
-    launch per layer with tensors passed directly. Returns False when the
-    layout is unsupported so the caller keeps the Triton commit.
+    """Fold this step's accepted tokens with one TileLang commit launch for
+    every layer. Returns False when the layout is unsupported so the caller
+    keeps the Triton commit.
     ``record_rows`` selects each row's record slot; None uses the row itself."""
     if batch == 0 or context.spec_query_len > 8 or len(context.checkpoints) == 0:
         return False
@@ -673,39 +674,28 @@ def launch_tilelang_commit(
     state_ref = context.checkpoints[0]
     pages, heads = state_ref.shape[0], state_ref.shape[1]
     row_stride = state_ref.stride(0) // 128
-    rows = (pages - 1) * row_stride + heads * 128
-    state_flat = state_ref.as_strided(
-        (rows, 128),
-        (128, 1),
-    )
     page_ids = state_indices[:batch]
-    for state, correction, normalized_key, decay in zip(
-        context.checkpoints,
+    if "layer_states" not in tilelang_commit:
+        tilelang_commit["layer_states"] = [_state_rows(state, pages, heads) for state in context.checkpoints]
+    kernel(
+        key,
+        tilelang_commit["layer_states"],
         context.correction_caches,
         context.normalized_key_caches,
         context.decay_caches,
-    ):
-        layer_state = (
-            state_flat
-            if state is state_ref
-            else state.as_strided(
-                ((pages - 1) * (state.stride(0) // 128) + heads * 128, 128),
-                (128, 1),
-            )
-        )
-        kernel(
-            key,
-            layer_state,
-            row_stride,
-            correction,
-            normalized_key,
-            decay,
-            page_ids,
-            plan_buffer,
-            batch,
-            pages,
-        )
+        page_ids,
+        plan_buffer,
+        row_stride,
+        batch,
+        pages,
+    )
     return True
+
+
+def _state_rows(state: torch.Tensor, pages: int, heads: int) -> torch.Tensor:
+    """The checkpoint as the (rows, HEAD_DIM) view the commit kernel indexes."""
+    rows = (pages - 1) * (state.stride(0) // HEAD_DIM) + heads * HEAD_DIM
+    return state.as_strided((rows, HEAD_DIM), (HEAD_DIM, 1))
 
 
 def prepare_tilelang_commit(context: KDARecoverSSMCommitContext, *, register: bool = True) -> bool:
@@ -752,6 +742,7 @@ def _tilelang_commit_key(context: KDARecoverSSMCommitContext, stride: int) -> An
             stride,
             tilelang_commit["block_cap"],
             heads=context.checkpoints[0].shape[1],
+            layers=len(context.checkpoints),
         )
     return tilelang_commit["keys"][stride]
 
@@ -1159,11 +1150,13 @@ def _make_fold_source(window_size: int) -> str:
     coefficient out of the preloaded correction vector, and vmula applies it
     to both halves of the key row.
 
-    The register file only holds 24 vector slots, and a single pass keeps
-    3 * window + 6 vectors live, which fills it at window six. A window of
-    seven or more therefore folds one half of the HEAD_DIM columns at a
-    time: each pass keeps 2 * window + 4 vectors live and still reads and
-    writes every state row exactly once.
+    The register file only holds 24 vector slots and this body keeps
+    3 * window + 6 vectors live, so a window of seven or more spills. That
+    is still the cheaper body: on Ascend 950 (probe_kda_fold_cost.py) the
+    one-pass fold costs 0.68 us per task at window eight against 1.32 us for
+    a two-pass split over the column halves that keeps every vector in
+    registers, because the split reads and writes every state row twice and
+    feeds only one vmula per vselr gather.
 
     The row loop stays rolled. Unrolling it gave every (row, position)
     pair its own gather temporary, because the gather's reinterpret
@@ -1195,106 +1188,60 @@ def _make_fold_source(window_size: int) -> str:
                 f"  __ubuf__ float* cb{pos} = (fold_len > {pos}) ? ({corr_base}) : zp;",
             ]
         )
-    if window_size > 6:
-        # A window of seven or more keeps 3 * window + 6 vectors live in one
-        # pass, past the 24-slot register file. Folding one half of the
-        # HEAD_DIM columns at a time keeps 2 * window + 4 live and leaves the
-        # S traffic unchanged: each half loads and stores its own vector.
-        halves = [0, 64]
-    else:
-        halves = [None]
-    for half in halves:
-        # The per-position keys and correction rows stay in registers across
-        # the row loop.
-        if half is None:
-            decl = "    pto::RegTensor<float> vs0, vs1, vd0, vd1;"
-            key_decl = (
-                "    pto::RegTensor<float> "
-                + ", ".join(f"vn{pos}{h}" for pos in range(window_size) for h in (0, 1))
-                + ";"
-            )
-        else:
-            decl = "    pto::RegTensor<float> vs, vd;"
-            key_decl = "    pto::RegTensor<float> " + ", ".join(f"vn{pos}" for pos in range(window_size)) + ";"
+    # The per-position keys and correction rows stay in registers across
+    # the row loop.
+    lines.extend(
+        [
+            "__VEC_SCOPE__ {",
+            "    auto pg32 = pset_b32(PAT_ALL);",
+            "    pto::RegTensor<float> vs0, vs1, vd0, vd1;",
+            "    pto::RegTensor<float> " + ", ".join(f"vn{pos}{h}" for pos in range(window_size) for h in (0, 1)) + ";",
+            "    pto::RegTensor<float> " + ", ".join(f"vc{pos}" for pos in range(window_size)) + ";",
+            "    vector_u32 vidx, vspu;",
+            "    vlds(vd0, dp, 0, NORM);",
+            "    vlds(vd1, dp, 64, NORM);",
+        ]
+    )
+    for pos in range(window_size):
         lines.extend(
             [
-                "__VEC_SCOPE__ {",
-                "    auto pg32 = pset_b32(PAT_ALL);",
-                decl,
-                key_decl,
-                "    pto::RegTensor<float> " + ", ".join(f"vc{pos}" for pos in range(window_size)) + ";",
-                "    vector_u32 vidx, vspu;",
+                f"    vlds(vn{pos}0, kb{pos}, 0, NORM);",
+                f"    vlds(vn{pos}1, kb{pos}, 64, NORM);",
+                f"    vlds(vc{pos}, cb{pos}, 0, NORM);",
             ]
         )
-        if half is None:
-            lines.extend(
-                [
-                    "    vlds(vd0, dp, 0, NORM);",
-                    "    vlds(vd1, dp, 64, NORM);",
-                ]
-            )
-        else:
-            lines.append(f"    vlds(vd, dp, {half}, NORM);")
-        for pos in range(window_size):
-            if half is None:
-                lines.extend(
-                    [
-                        f"    vlds(vn{pos}0, kb{pos}, 0, NORM);",
-                        f"    vlds(vn{pos}1, kb{pos}, 64, NORM);",
-                    ]
-                )
-            else:
-                lines.append(f"    vlds(vn{pos}, kb{pos}, {half}, NORM);")
-            lines.append(f"    vlds(vc{pos}, cb{pos}, 0, NORM);")
-        lines.append(f"    for (uint16_t r = 0; r < {FOLD_ROWS}; ++r) {{")
-        off = f"r * {HEAD_DIM}"
-        if half is None:
-            lines.extend(
-                [
-                    f"      vlds(vs0, sp, {off}, NORM);",
-                    f"      vlds(vs1, sp, {off} + 64, NORM);",
-                    "      vmul(vs0, vs0, vd0, pg32, MODE_ZEROING);",
-                    "      vmul(vs1, vs1, vd1, pg32, MODE_ZEROING);",
-                ]
-            )
-        else:
-            lines.extend(
-                [
-                    f"      vlds(vs, sp, {off} + {half}, NORM);",
-                    "      vmul(vs, vs, vd, pg32, MODE_ZEROING);",
-                ]
-            )
-        lines.append("      vdup(vidx, (uint32_t)r, pg32, MODE_ZEROING);")
-        for pos in range(window_size):
-            # vselr has no f32 variant, so the gather reads the correction
-            # row through its uint32 view and the FMA reads the gather result
-            # through its f32 view: register reinterprets, not data movements.
-            # The result is consumed in place, without a named f32 copy, so
-            # a window of six fits the single pass in the 24-slot file.
-            lines.extend(
-                [
-                    "      {",
-                    f"        vselr(vspu, (vector_u32&)vc{pos}, vidx);",
-                    (
-                        f"        vmula(vs0, (vector_f32&)vspu, vn{pos}0, pg32, MODE_ZEROING);"
-                        f"        vmula(vs1, (vector_f32&)vspu, vn{pos}1, pg32, MODE_ZEROING);"
-                        if half is None
-                        else f"        vmula(vs, (vector_f32&)vspu, vn{pos}, pg32, MODE_ZEROING);"
-                    ),
-                    "      }",
-                ]
-            )
-        if half is None:
-            lines.extend(
-                [
-                    f"      vsts(vs0, sp, {off}, NORM_B32, pg32);",
-                    f"      vsts(vs1, sp, {off} + 64, NORM_B32, pg32);",
-                ]
-            )
-        else:
-            lines.append(f"      vsts(vs, sp, {off} + {half}, NORM_B32, pg32);")
-        lines.append("    }")
-        lines.append("}")
+    lines.append(f"    for (uint16_t r = 0; r < {FOLD_ROWS}; ++r) {{")
+    off = f"r * {HEAD_DIM}"
+    lines.extend(
+        [
+            f"      vlds(vs0, sp, {off}, NORM);",
+            f"      vlds(vs1, sp, {off} + 64, NORM);",
+            "      vmul(vs0, vs0, vd0, pg32, MODE_ZEROING);",
+            "      vmul(vs1, vs1, vd1, pg32, MODE_ZEROING);",
+            "      vdup(vidx, (uint32_t)r, pg32, MODE_ZEROING);",
+        ]
+    )
+    for pos in range(window_size):
+        # vselr has no f32 variant, so the gather reads the correction row
+        # through its uint32 view and both FMAs read the gather result through
+        # its f32 view: register reinterprets, not data movements.
+        lines.extend(
+            [
+                "      {",
+                f"        vselr(vspu, (vector_u32&)vc{pos}, vidx);",
+                f"        vmula(vs0, (vector_f32&)vspu, vn{pos}0, pg32, MODE_ZEROING);",
+                f"        vmula(vs1, (vector_f32&)vspu, vn{pos}1, pg32, MODE_ZEROING);",
+                "      }",
+            ]
+        )
+    lines.extend(
+        [
+            f"      vsts(vs0, sp, {off}, NORM_B32, pg32);",
+            f"      vsts(vs1, sp, {off} + 64, NORM_B32, pg32);",
+            "    }",
+            "}",
+        ]
+    )
     lines.extend(
         [
             "}",
@@ -2879,128 +2826,152 @@ class CommitKey:
     capacity: int
     index_stride: int
     block_cap: int
+    layers: int = 1
     threads: int = COMMIT_THREADS
 
 
-def _make_commit_jit() -> Any:
-    """Build the per-layer commit kernel; the layout comes in through the key."""
+COMMIT_LAYER_BODY = """
+@T.macro
+def _commit_layer(state_ub, correction_ub, key_ub, decay_ub, S, C, K, D,
+                  row, head, count, src, dst, record, row_stride, window, threads, active):
+    if active:
+        # One MTE3_MTE2 credit per AIV guards the state_ub reuse across waves.
+        # Ascend takes the event id as an immediate, and only a working wave
+        # pairs the credit, so a deferred step's idle blocks touch it once.
+        T.ascend_wait_flag("MTE3_MTE2", 0)
+        state_row = src * row_stride + head * HEAD_DIM
+        T.copy(S[state_row : state_row + HEAD_DIM, 0:HEAD_DIM], state_ub)
+        T.copy(C[record, head, 0:count, 0:HEAD_DIM], correction_ub[0:count, 0:HEAD_DIM])
+        T.copy(K[record, head, 0:count, 0:HEAD_DIM], key_ub[0:count, 0:HEAD_DIM])
+        T.copy(D[record, head, 0:count, 0:HEAD_DIM], decay_ub[0:count, 0:HEAD_DIM])
+        T.ascend_set_flag("MTE2_V", 0)
+        T.ascend_wait_flag("MTE2_V", 0)
+        # S <- S * decay[pos] + correction[pos] outer key[pos], the Triton
+        # commit's forward recurrence over the accepted prefix. The
+        # T.Parallel fold needs its own SimtVF region; the flags and DMA
+        # copies stay outside it.
+        for pos in T.serial(window):
+            if pos < count:
+                with T.SimtVF(threads=threads):
+                    for i in T.Parallel(HEAD_DIM * HEAD_DIM):
+                        v = i // HEAD_DIM
+                        k = i % HEAD_DIM
+                        state_ub[v, k] = state_ub[v, k] * T.Cast("float32", decay_ub[pos, k]) + (
+                            correction_ub[pos, v] * T.Cast("float32", key_ub[pos, k])
+                        )
+        T.ascend_set_flag("V_MTE3", 0)
+        T.ascend_wait_flag("V_MTE3", 0)
+        dst_row = dst * row_stride + head * HEAD_DIM
+        T.copy(state_ub, S[dst_row : dst_row + HEAD_DIM, 0:HEAD_DIM])
+        T.ascend_set_flag("MTE3_MTE2", 0)
+"""
+
+
+def _make_commit_jit(layers: int) -> Any:
+    """Build the commit kernel for ``layers`` layers.
+
+    Every block runs the per-layer wave loops back to back, so one launch
+    folds the whole model where the Triton commit spends one launch per
+    layer. TileLang has no pointer table, so the per-layer tensors are
+    separate parameters and the program is generated: its arity is the layer
+    count. The source is registered with linecache because tilelang.jit reads
+    the kernel back through inspect. The z3 auto-scheduler is off: its solve
+    grows quadratically with the per-layer body copies (300s at twelve layers
+    against 12s) and the explicit flags already order every DMA.
+    """
     import tilelang
     import tilelang.ascend.language as T
 
-    @tilelang.jit(target="ascend", execution_backend="tvm_ffi")
-    def kda_commit(
-        S,
-        C,
-        K,
-        D,
-        PageIds,
-        P,
-        row_stride: T.int32,
-        batch: T.int32,
-        pages: T.int32,
-        *,
-        key: CommitKey,
-    ):
-        heads, window = key.heads, key.window
-        block_cap, capacity = key.block_cap, key.capacity
-        index_stride = key.index_stride
-        ni = T.dynamic("ni")
-        rows = T.dynamic("state_rows")
-        S: T.Tensor((rows, HEAD_DIM), "float32")  # type: ignore[no-redef]
-        C: T.Tensor((capacity, heads, window, HEAD_DIM), "float32")  # type: ignore[no-redef]
-        K: T.Tensor((capacity, heads, window, HEAD_DIM), "bfloat16")  # type: ignore[no-redef]
-        D: T.Tensor((capacity, heads, window, HEAD_DIM), "bfloat16")  # type: ignore[no-redef]
-        PageIds: T.StridedTensor((ni,), (index_stride,), "int32")  # type: ignore[no-redef]
-        P: T.Tensor((COMMIT_PLAN_ROWS, capacity), "int32")  # type: ignore[no-redef]
-        tasks = batch * heads
-        with T.Kernel(block_cap) as block:  # noqa: SIM117 - preserve nested TileLang scopes
-            state_ub = T.alloc_shared((HEAD_DIM, HEAD_DIM), "float32")
-            correction_ub = T.alloc_shared((window, HEAD_DIM), "float32")
-            key_ub = T.alloc_shared((window, HEAD_DIM), "bfloat16")
-            decay_ub = T.alloc_shared((window, HEAD_DIM), "bfloat16")
-            # One MTE3_MTE2 credit per AIV with a literal flag id: Ascend takes
-            # the event id as an immediate, so a runtime slot index cannot
-            # address the hardware flag. The wave loop pairs the credit
-            # unconditionally at its top and bottom, so a guarded-out or tail
-            # wave keeps the balance; the epilogue drains the last one.
-            T.ascend_set_flag("MTE3_MTE2", 0)
-            for wave in T.serial((tasks + block_cap - 1) // block_cap):
-                task = wave * block_cap + block
-                safe_task = T.min(task, T.max(tasks - 1, 0))
-                row = safe_task // heads
-                head = safe_task % heads
-                count = P[0, row]
-                src = PageIds[row]
-                dst = P[1, row]
-                record = P[2, row]
-                T.ascend_wait_flag("MTE3_MTE2", 0)
-                if (
-                    task < tasks
-                    and count > 0
-                    and count <= window
-                    and record >= 0
-                    and record < capacity
-                    and src > 0
-                    and src < pages
-                    and dst > 0
-                    and dst < pages
-                ):
-                    state_row = src * row_stride + head * HEAD_DIM
-                    T.copy(S[state_row : state_row + HEAD_DIM, 0:HEAD_DIM], state_ub)
-                    T.copy(C[record, head, 0:count, 0:HEAD_DIM], correction_ub[0:count, 0:HEAD_DIM])
-                    T.copy(K[record, head, 0:count, 0:HEAD_DIM], key_ub[0:count, 0:HEAD_DIM])
-                    T.copy(D[record, head, 0:count, 0:HEAD_DIM], decay_ub[0:count, 0:HEAD_DIM])
-                    T.ascend_set_flag("MTE2_V", 0)
-                    T.ascend_wait_flag("MTE2_V", 0)
-                    # S <- S * decay[pos] + correction[pos] outer key[pos],
-                    # the Triton commit's forward recurrence over the accepted
-                    # prefix. The T.Parallel fold needs its own SimtVF region,
-                    # while the sync flags and DMA copies must stay outside it:
-                    # a simt_vf function can only call simt_callee functions on
-                    # Ascend.
-                    for pos in T.serial(window):
-                        if pos < count:
-                            with T.SimtVF(threads=key.threads):
-                                for i in T.Parallel(HEAD_DIM * HEAD_DIM):
-                                    v = i // HEAD_DIM
-                                    k = i % HEAD_DIM
-                                    state_ub[v, k] = state_ub[v, k] * T.Cast(
-                                        "float32", decay_ub[pos, k]
-                                    ) + correction_ub[pos, v] * T.Cast("float32", key_ub[pos, k])
-                    T.ascend_set_flag("V_MTE3", 0)
-                    T.ascend_wait_flag("V_MTE3", 0)
-                    dst_row = dst * row_stride + head * HEAD_DIM
-                    T.copy(state_ub, S[dst_row : dst_row + HEAD_DIM, 0:HEAD_DIM])
-                T.ascend_set_flag("MTE3_MTE2", 0)
-            T.ascend_wait_flag("MTE3_MTE2", 0)
-
-    return kda_commit
+    shapes = {
+        "S": ("(rows, HEAD_DIM)", "float32"),
+        "C": ("(capacity, heads, window, HEAD_DIM)", "float32"),
+        "K": ("(capacity, heads, window, HEAD_DIM)", "bfloat16"),
+        "D": ("(capacity, heads, window, HEAD_DIM)", "bfloat16"),
+    }
+    # Grouped by tensor kind, in the order __call__ passes them.
+    names = [f"{kind}{layer}" for kind in shapes for layer in range(layers)]
+    annotations = [
+        f'    {kind}{layer}: T.Tensor({shape}, "{dtype}")'
+        for kind, (shape, dtype) in shapes.items()
+        for layer in range(layers)
+    ]
+    calls = []
+    for layer in range(layers):
+        s, c, k, d = (f"{name}{layer}" for name in ("S", "C", "K", "D"))
+        calls.append(
+            f"            _commit_layer(state_ub, correction_ub, key_ub, decay_ub, {s}, {c}, {k}, {d}, "
+            "row, head, count, src, dst, record, row_stride, window, key.threads, active)"
+        )
+    source = (
+        COMMIT_LAYER_BODY
+        + "\n@tilelang.jit(target='ascend', execution_backend='tvm_ffi', "
+        + "pass_configs={'tl.enable_auto_schedule': False})\n"
+        + f"def kda_commit({', '.join(names)}, PageIds, P, row_stride: T.int32, batch: T.int32, "
+        + "pages: T.int32, *, key: CommitKey):\n"
+        + "    heads, window = key.heads, key.window\n"
+        + "    block_cap, capacity = key.block_cap, key.capacity\n"
+        + "    index_stride = key.index_stride\n"
+        + '    ni = T.dynamic("ni")\n'
+        + '    rows = T.dynamic("state_rows")\n'
+        + "\n".join(annotations)
+        + "\n"
+        + '    PageIds: T.StridedTensor((ni,), (index_stride,), "int32")\n'
+        + f'    P: T.Tensor(({COMMIT_PLAN_ROWS}, capacity), "int32")\n'
+        + "    tasks = batch * heads\n"
+        + "    with T.Kernel(block_cap) as block:\n"
+        + '        state_ub = T.alloc_shared((HEAD_DIM, HEAD_DIM), "float32")\n'
+        + '        correction_ub = T.alloc_shared((window, HEAD_DIM), "float32")\n'
+        + '        key_ub = T.alloc_shared((window, HEAD_DIM), "bfloat16")\n'
+        + '        decay_ub = T.alloc_shared((window, HEAD_DIM), "bfloat16")\n'
+        + '        T.ascend_set_flag("MTE3_MTE2", 0)\n'
+        + "        for wave in T.serial((tasks + block_cap - 1) // block_cap):\n"
+        + "            task = wave * block_cap + block\n"
+        + "            safe_task = T.min(task, T.max(tasks - 1, 0))\n"
+        + "            row = safe_task // heads\n"
+        + "            head = safe_task % heads\n"
+        + "            count = P[0, row]\n"
+        + "            src = PageIds[row]\n"
+        + "            dst = P[1, row]\n"
+        + "            record = P[2, row]\n"
+        + "            active = task < tasks and count > 0 and count <= window and record >= 0 \\\n"
+        + "                and record < capacity and src > 0 and src < pages and dst > 0 and dst < pages\n"
+        + "\n".join(calls)
+        + "\n"
+        + '        T.ascend_wait_flag("MTE3_MTE2", 0)\n'
+    )
+    filename = f"<kda_commit_{layers}layers>"
+    linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
+    scope = {"T": T, "tilelang": tilelang, "CommitKey": CommitKey, "HEAD_DIM": HEAD_DIM}
+    exec(compile(source, filename, "exec"), scope)
+    return scope["kda_commit"]
 
 
 class KDACommitJitKernel(AscendTileLangJitKernel[CommitKey]):
-    """One commit executor per worker device and static layout."""
+    """One commit executor per worker device; one program per layer count."""
 
     def __init__(self) -> None:
         super().__init__()
-        self._jit: Any = None
+        self._jits: dict[int, Any] = {}
 
     def kernel(self, compile_key: CommitKey | None = None):
-        if self._jit is None:
-            self._jit = _make_commit_jit()
-        return self._jit
+        assert compile_key is not None
+        if compile_key.layers not in self._jits:
+            self._jits[compile_key.layers] = _make_commit_jit(compile_key.layers)
+        return self._jits[compile_key.layers]
 
     def get_warmup_keys(self, keys):
         return keys
 
     def warmup_inputs(self, compile_key: CommitKey) -> dict[str, Any]:
         records = compile_key.capacity * compile_key.heads * compile_key.window * HEAD_DIM
+        layers = range(compile_key.layers)
         return {
             "compile_key": compile_key,
-            "state": make_tilelang_warmup_tensor(torch.float32, COMMIT_WARMUP_ELEMENTS * HEAD_DIM),
+            "states": [make_tilelang_warmup_tensor(torch.float32, COMMIT_WARMUP_ELEMENTS * HEAD_DIM) for _ in layers],
             "row_stride": HEAD_DIM,
-            "correction": make_tilelang_warmup_tensor(torch.float32, records),
-            "normalized_key": make_tilelang_warmup_tensor(torch.bfloat16, records),
-            "decay": make_tilelang_warmup_tensor(torch.bfloat16, records),
+            "corrections": [make_tilelang_warmup_tensor(torch.float32, records) for _ in layers],
+            "normalized_keys": [make_tilelang_warmup_tensor(torch.bfloat16, records) for _ in layers],
+            "decays": [make_tilelang_warmup_tensor(torch.bfloat16, records) for _ in layers],
             "page_ids": make_tilelang_warmup_tensor(torch.int32, COMMIT_WARMUP_ELEMENTS),
             "plan": make_tilelang_warmup_tensor(torch.int32, COMMIT_PLAN_ROWS, compile_key.capacity),
             "batch": 1,
@@ -3011,19 +2982,19 @@ class KDACommitJitKernel(AscendTileLangJitKernel[CommitKey]):
     def __call__(
         self,
         compile_key: CommitKey,
-        state: Any,
-        row_stride: int,
-        correction: Any,
-        normalized_key: Any,
-        decay: Any,
+        states: Sequence[Any],
+        corrections: Sequence[Any],
+        normalized_keys: Sequence[Any],
+        decays: Sequence[Any],
         page_ids: Any,
         plan: Any,
+        row_stride: int,
         batch: int,
         pages: int,
     ) -> tuple[tuple[()], tuple[Any, ...], dict[str, Any]]:
         return (
-            (),
-            (state, correction, normalized_key, decay, page_ids, plan, row_stride, batch, pages),
+            (compile_key,),
+            (*states, *corrections, *normalized_keys, *decays, page_ids, plan, row_stride, batch, pages),
             {"key": compile_key},
         )
 
@@ -3035,6 +3006,7 @@ def _layout_key(
     block_cap: int,
     *,
     heads: int,
+    layers: int = 1,
 ) -> CommitKey:
     return CommitKey(
         heads=heads,
@@ -3042,4 +3014,5 @@ def _layout_key(
         capacity=record_capacity,
         index_stride=index_stride,
         block_cap=block_cap,
+        layers=layers,
     )

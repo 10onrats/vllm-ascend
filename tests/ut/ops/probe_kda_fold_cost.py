@@ -5,9 +5,9 @@
 Every block folds a 128x128 fp32 state window with the production fold
 (vlds/vmul/vselr/vmula/vsts) ``--iters`` times. The probe reports the kernel
 duration per iteration, which is the fold cost of one task, for each window.
-The ``vdup`` variant swaps the per-(row, position) vselr broadcast for a
-constant, so the gather's share is the difference between the two runs, and
-``--pure`` drops the GM traffic so only the vector compute remains.
+``--variants`` selects the fold bodies to compare: the production ``prod``
+body and a constant ``vdup`` in place of the per-(row, position) vselr
+broadcast. ``--pure`` drops the GM traffic so only the vector compute remains.
 
     ASCEND_RT_VISIBLE_DEVICES=3 python tests/ut/ops/probe_kda_fold_cost.py
 """
@@ -29,11 +29,11 @@ import torch
 import torch_npu  # noqa: F401
 from torch_npu.profiler import ProfilerActivity, profile, tensorboard_trace_handler
 
+import vllm_ascend.ops.tilelang.kimi.kda_recoverssm as kda
 from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import (
     FOLD_ROWS,
     HEAD_DIM,
     SIMT_THREADS,
-    _make_fold_source,
     _source_function,
 )
 
@@ -54,15 +54,22 @@ def _profiler_options() -> dict:
         return {}
 
 
-def _make_probe(window: int, no_gather: bool, tasks: int, pure: bool):
-    code = _make_fold_source(window)
-    if no_gather:
+def _fold_code(window: int, variant: str) -> str:
+    code = kda._make_fold_source(window)
+    if variant == "vdup":
         code = re.sub(
             r"vselr\(vspu, \(vector_u32&\)vc\d+, vidx\);",
             "vdup(vspu, (uint32_t)0x3F800000, pg32, MODE_ZEROING);",
             code,
         )
         assert "vselr" not in code
+    elif variant != "prod":
+        raise ValueError(variant)
+    return code
+
+
+def _make_probe(window: int, variant: str, tasks: int, pure: bool):
+    code = _fold_code(window, variant)
     source = _source_function(
         "kda_fold",
         code,
@@ -158,7 +165,7 @@ def main():
     parser.add_argument("--iters", type=int, default=32)
     parser.add_argument("--windows", default="1,4,8")
     parser.add_argument("--pure", action="store_true", help="no GM traffic: vector compute only")
-    parser.add_argument("--gathers", default="vselr,vdup")
+    parser.add_argument("--variants", default="prod,vdup")
     args = parser.parse_args()
     torch.npu.set_device(0)
     device = torch.device("npu", 0)
@@ -168,12 +175,11 @@ def main():
     decay = torch.rand(HEAD_DIM, dtype=torch.float32, device=device)
     known: set[str] = set()
     print(f"tasks={tasks} iters={iters}: us per task per fold (128 rows)", flush=True)
-    for gather in args.gathers.split(","):
-        no_gather = gather == "vdup"
+    for variant in args.variants.split(","):
         for window in [int(w) for w in args.windows.split(",")]:
             keys = torch.randn(window, HEAD_DIM, dtype=torch.float32, device=device) * 0.1
             corr = torch.randn(window, HEAD_DIM, dtype=torch.float32, device=device) * 0.05
-            probe = _make_probe(window, no_gather, tasks, args.pure)
+            probe = _make_probe(window, variant, tasks, args.pure)
             started = time.perf_counter()
             probe(state, decay, keys, corr, 2)
             torch.npu.synchronize()
@@ -186,7 +192,7 @@ def main():
                 probe(state, decay, keys, corr, iters)
                 torch.npu.synchronize()
             per_iter = _kernel_us(known) / iters
-            label = gather + (" pure" if args.pure else "")
+            label = variant + (" pure" if args.pure else "")
             print(
                 f"window={window} {label}: {per_iter:.3f} us/task "
                 f"({per_iter / window * 1000:.0f} ns/position, compile {compile_s:.1f}s)",
