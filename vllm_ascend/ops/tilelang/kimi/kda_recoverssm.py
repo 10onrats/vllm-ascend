@@ -35,7 +35,6 @@ SIMT_THREADS = 256
 # for the writeback of the task two iterations back. A task folds its windows
 # in two rounds, so the second round reuses the buffers the first released.
 FOLD_ROWS = HEAD_DIM // 4
-FOLD_BUFFERS = 4
 
 VERIFY_SLOTS = 2
 VERIFY_SUBCORES = 2
