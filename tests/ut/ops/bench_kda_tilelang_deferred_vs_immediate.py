@@ -160,6 +160,8 @@ class Case:
     # Deferred-only steady state: the gate consumed the plan in the last
     # warmup step, so measured executions restore it from this snapshot.
     plan: tuple[torch.Tensor, ...] | None = field(default=None, repr=False)
+    shape: tuple = ()
+    pattern: str = ""
 
     def launch_verify_layer(self, layer) -> None:
         records = layer.recoverssm_records
@@ -241,6 +243,39 @@ class Case:
         for layer, (initial_state, initial_conv) in zip(self.layers, self.resets):
             layer.kv_cache[1].copy_(initial_state)
             layer.kv_cache[0].copy_(initial_conv)
+
+    def enter_steady_state(self) -> None:
+        """Snapshot the replay plan and prove that staging it folds rows.
+
+        The measured executions restore the plan and stage it before every
+        verify; a plan the gate already consumed would silently measure the
+        verify without its fold and understate the fused path.
+        """
+        if not (self.defer and self.label == "tilelang"):
+            return
+        replay = self.context.deferred_replay
+        self.snapshot_plan()
+        self.arm_replay()
+        self.stage()
+        torch.npu.synchronize()
+        staged = replay.lens[: self.indices.shape[0]]
+        expects_fold = bool((self.counts > 0).any().item())
+        if expects_fold and not bool((staged > 0).any().item()):
+            raise RuntimeError(
+                f"deferred plan for {self.shape} {self.pattern} staged no pending fold"
+                f" (replay_lens={staged.tolist()[:8]}); the fused path would not be measured"
+            )
+        self.commit()
+        torch.npu.synchronize()
+
+    def queue_execution(self) -> None:
+        """One measured engine step: clean state, restored plan, stage, verify, commit."""
+        self.reset_state()
+        if self.defer and self.label == "tilelang":
+            self.arm_replay()
+        self.stage()
+        self.launch_verify()
+        self.commit()
 
 
 def build_case(
@@ -387,6 +422,8 @@ def build_case(
         counts=counts,
         outputs=outputs,
         resets=resets,
+        shape=shape,
+        pattern=pattern,
     )
 
 
@@ -588,33 +625,7 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
                 f" {bad[:4]} replay_lens={lens[:8]} replay_rows={rows[:8]}"
             )
     for case in cases:
-        if case.defer and case.label == "tilelang":
-            replay = case.context.deferred_replay
-            case.snapshot_plan()
-            # The measured executions restore the plan and stage it before
-            # every verify. Prove that this yields a pending fold: a plan
-            # the gate already consumed would silently measure the verify
-            # without its fold and understate the fused path.
-            case.arm_replay()
-            case.stage()
-            torch.npu.synchronize()
-            staged = replay.lens[: case.indices.shape[0]]
-            expects_fold = bool((case.counts > 0).any().item())
-            if expects_fold and not bool((staged > 0).any().item()):
-                raise RuntimeError(
-                    f"deferred plan for {shape} {pattern} staged no pending fold"
-                    f" (replay_lens={staged.tolist()[:8]}); the fused path would not be measured"
-                )
-            case.commit()
-            torch.npu.synchronize()
-
-    def queue_execution(case: Case) -> None:
-        case.reset_state()
-        if case.defer and case.label == "tilelang":
-            case.arm_replay()
-        case.stage()
-        case.launch_verify()
-        case.commit()
+        case.enter_steady_state()
 
     # ABBA: each path runs once first and once second per pair, so ordering
     # cannot bias the medians. The kernels land in the trace in exactly
@@ -636,7 +647,7 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
         skipped_kernels(recoverssm_module, PLAN_KERNELS),
     ):
         for label in sequence:
-            queue_execution(by_label[label])
+            by_label[label].queue_execution()
         torch.npu.synchronize()
     rows = _new_kernel_rows(TRACE_ROOT, known)
     records = _assign_rows(rows, sequence)
