@@ -601,13 +601,13 @@ def _assign_rows(rows: list[tuple[str, float, float]], sequence: list[str]) -> d
 
 
 def _medians(records: list) -> tuple:
-    verify_sums, commit_times, totals = [], [], []
+    verify_means, commit_times, totals = [], [], []
     for verify_us, commit_us in records:
-        verify_sums.append(sum(verify_us))
+        verify_means.append(sum(verify_us) / len(verify_us))
         commit_times.append(commit_us)
         totals.append(sum(verify_us) + commit_us)
     return (
-        statistics.median(verify_sums),
+        statistics.median(verify_means),
         statistics.median(commit_times),
         statistics.median(totals),
     )
