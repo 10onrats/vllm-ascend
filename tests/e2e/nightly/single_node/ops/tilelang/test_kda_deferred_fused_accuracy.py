@@ -169,7 +169,7 @@ def _assert_close(actual, expected, name: str, context: str) -> float:
     error = (actual - expected).abs()
     ratio = float((error <= atol + rtol * expected.abs()).double().mean())
     worst = float(error.max())
-    assert ratio >= 0.99, f"{context}: {name} mixed-tolerance pass ratio {ratio:.5f} < 0.99"
+    assert ratio >= 0.99, f"{context}: {name} mixed-tolerance pass ratio {ratio:.5f} < 0.99 (max abs {worst:.3e})"
     assert worst <= limit, f"{context}: {name} maximum absolute error {worst:.3e} > {limit}"
     return worst
 

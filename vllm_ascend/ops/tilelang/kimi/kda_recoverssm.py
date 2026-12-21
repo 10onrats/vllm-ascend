@@ -33,6 +33,11 @@ SIMT_THREADS = 256
 # for the writeback of the task two iterations back. A task folds its windows
 # in two rounds, so the second round reuses the buffers the first released.
 FOLD_ROWS = HEAD_DIM // 4
+# A row whose pending window is shorter than the kernel's folds through one of
+# these smaller bodies instead of multiplying every (row, position) pair.
+FOLD_SHORT_WINDOWS = (2, 4)
+# Probe rows per P reload in the push; it bounds the live vector registers.
+PUSH_ROWS = 3
 
 VERIFY_SLOTS = 2
 VERIFY_SUBCORES = 2
@@ -1210,7 +1215,9 @@ def _make_push_source(window_size: int) -> str:
             "  auto pg32 = pset_b32(PAT_ALL);",
             "  uint32_t one = 1;",
             "  auto pg1 = pto::CreatePredicate<float>(one);",
-            "  pto::RegTensor<float> vn0, vn1, vp0, vp1, vt0, vt1, vs0;",
+            "  pto::RegTensor<float> vn0, vn1;",
+            f"  pto::RegTensor<float> vp0[{PUSH_ROWS}], vp1[{PUSH_ROWS}], vt0[{PUSH_ROWS}],"
+            f" vt1[{PUSH_ROWS}], vs[{PUSH_ROWS}];",
             # Dead positions get an explicit zero column: apply multiplies
             # every t1 slot by its (zeroed) correction, and 0 * stale NaN is not 0.
             "  pto::RegTensor<float> vz;",
@@ -1218,29 +1225,42 @@ def _make_push_source(window_size: int) -> str:
         ]
     )
 
-    def dot_rows(r):
-        return [
-            f"    vlds(vp0, Pp, {r * HEAD_DIM}, NORM);",
-            f"    vlds(vp1, Pp, {r * HEAD_DIM} + 64, NORM);",
-            "    vmul(vt0, vp0, vn0, pg32, MODE_ZEROING);",
-            "    vmul(vt1, vp1, vn1, pg32, MODE_ZEROING);",
-            # Add the two half products lane-wise before one reduction; a
-            # Scalar loop over the scratch serialized on UB->Scalar latency.
-            "    vadd(vt0, vt0, vt1, pg32, MODE_ZEROING);",
-            "    vcadd(vs0, vt0, pg32, MODE_ZEROING);",
-            f"    vsts(vs0, tp, {r * t1_row} + {pos}, ONEPT_B32, pg1);",
-        ]
-
-    for pos in range(window_size):
-        off = pos * HEAD_DIM
-        lines.extend(
-            [f"  if (fold_len > {pos}) {{", f"    vlds(vn0, np, {off}, NORM);", f"    vlds(vn1, np, {off + 64}, NORM);"]
-        )
-        for r in range(probe_rows):
-            lines.extend(dot_rows(r))
-        lines.append("  } else {")
-        lines.extend(f"    vsts(vz, tp, {r * t1_row + pos}, ONEPT_B32, pg1);" for r in range(probe_rows))
-        lines.append("  }")
+    # Each group of PUSH_ROWS probe rows loads its P rows once and reuses them
+    # over every position; the rows' reductions are independent, so they overlap.
+    for base in range(0, probe_rows, PUSH_ROWS):
+        rows = range(base, min(base + PUSH_ROWS, probe_rows))
+        for r in rows:
+            lines.extend(
+                [
+                    f"  vlds(vp0[{r - base}], Pp, {r * HEAD_DIM}, NORM);",
+                    f"  vlds(vp1[{r - base}], Pp, {r * HEAD_DIM} + 64, NORM);",
+                ]
+            )
+        for pos in range(window_size):
+            off = pos * HEAD_DIM
+            lines.extend(
+                [
+                    f"  if (fold_len > {pos}) {{",
+                    f"    vlds(vn0, np, {off}, NORM);",
+                    f"    vlds(vn1, np, {off + 64}, NORM);",
+                ]
+            )
+            for r in rows:
+                k = r - base
+                lines.extend(
+                    [
+                        f"    vmul(vt0[{k}], vp0[{k}], vn0, pg32, MODE_ZEROING);",
+                        f"    vmul(vt1[{k}], vp1[{k}], vn1, pg32, MODE_ZEROING);",
+                        # Add the two half products lane-wise before one reduction; a
+                        # Scalar loop over the scratch serialized on UB->Scalar latency.
+                        f"    vadd(vt0[{k}], vt0[{k}], vt1[{k}], pg32, MODE_ZEROING);",
+                        f"    vcadd(vs[{k}], vt0[{k}], pg32, MODE_ZEROING);",
+                        f"    vsts(vs[{k}], tp, {r * t1_row} + {pos}, ONEPT_B32, pg1);",
+                    ]
+                )
+            lines.append("  } else {")
+            lines.extend(f"    vsts(vz, tp, {r * t1_row + pos}, ONEPT_B32, pg1);" for r in rows)
+            lines.append("  }")
     lines.extend(
         [
             "}",
@@ -1272,8 +1292,9 @@ def _make_apply_source(window_size: int) -> str:
     Y[i] += sum_p t1[p][i] * c[p] over the live probe rows.
 
     t1 is stored transposed so one load covers a probe row and vselr splats
-    the multiplier each position needs; dead positions read the zero buffer.
-    The loops stay rolled: unrolling spilled the VF stack from window five."""
+    the multiplier each position needs. Correction and index vectors are
+    hoisted once per column half and two probe rows accumulate at once, so
+    the gather chains overlap."""
     t1_row = (window_size + 7) // 8 * 8
     lines = [
         "{",
@@ -1285,29 +1306,50 @@ def _make_apply_source(window_size: int) -> str:
         "  int fold_len = mp[0];",
         "  __VEC_SCOPE__ {",
         "    auto pg32 = pset_b32(PAT_ALL);",
-        "    pto::RegTensor<float> vy, vc, vt;",
-        "    vector_u32 vtu, vidx, vspu;",
-        "    vector_f32 vsp;",
+        "    pto::RegTensor<float> vya, vyb, vta, vtb, " + ", ".join(f"vc{j}" for j in range(window_size)) + ";",
+        "    vector_u32 vtua, vtub, vspua, vspub, " + ", ".join(f"vidx{j}" for j in range(window_size)) + ";",
+        "    vector_f32 vspa, vspb;",
         "    for (uint16_t h = 0; h < 2; ++h) {",
         "      int h_off = h * 64;",
-        f"      for (uint16_t r = 0; r < {2 * window_size}; ++r) {{",
-        f"        vlds(vt, tp, r * {t1_row}, NORM);",
-        "        vtu = *(vector_u32*)(&vt);",
-        f"        vlds(vy, yp, r * {HEAD_DIM} + h_off, NORM);",
-        f"        for (uint16_t p = 0; p < {window_size}; ++p) {{",
-        f"          __ubuf__ float* cb = (fold_len > p) ? (cp + p * {HEAD_DIM}) : zp;",
-        "          vlds(vc, cb, h_off, NORM);",
-        "          vdup(vidx, (uint32_t)p, pg32, MODE_ZEROING);",
-        "          vselr(vspu, vtu, vidx);",
-        "          vsp = *(vector_f32*)(&vspu);",
-        "          vmula(vy, vsp, vc, pg32, MODE_ZEROING);",
-        "        }",
-        f"        vsts(vy, yp, r * {HEAD_DIM} + h_off, NORM_B32, pg32);",
-        "      }",
-        "    }",
-        "  }",
-        "}",
     ]
+    for p in range(window_size):
+        lines.extend(
+            [
+                f"      __ubuf__ float* cb{p} = (fold_len > {p}) ? (cp + {p * HEAD_DIM}) : zp;",
+                f"      vlds(vc{p}, cb{p}, h_off, NORM);",
+                f"      vdup(vidx{p}, (uint32_t){p}, pg32, MODE_ZEROING);",
+            ]
+        )
+    lines.append(f"      for (uint16_t r = 0; r < {2 * window_size}; r += 2) {{")
+    lines.extend(
+        [
+            f"        vlds(vta, tp, r * {t1_row}, NORM);",
+            f"        vlds(vtb, tp, (r + 1) * {t1_row}, NORM);",
+            "        vtua = *(vector_u32*)(&vta);",
+            "        vtub = *(vector_u32*)(&vtb);",
+            f"        vlds(vya, yp, r * {HEAD_DIM} + h_off, NORM);",
+            f"        vlds(vyb, yp, (r + 1) * {HEAD_DIM} + h_off, NORM);",
+        ]
+    )
+    for p in range(window_size):
+        lines.extend(
+            [
+                f"        vselr(vspua, vtua, vidx{p});",
+                "        vspa = *(vector_f32*)(&vspua);",
+                f"        vmula(vya, vspa, vc{p}, pg32, MODE_ZEROING);",
+                f"        vselr(vspub, vtub, vidx{p});",
+                "        vspb = *(vector_f32*)(&vspub);",
+                f"        vmula(vyb, vspb, vc{p}, pg32, MODE_ZEROING);",
+            ]
+        )
+    lines.extend(
+        [
+            f"        vsts(vya, yp, r * {HEAD_DIM} + h_off, NORM_B32, pg32);",
+            f"        vsts(vyb, yp, (r + 1) * {HEAD_DIM} + h_off, NORM_B32, pg32);",
+            "      }",
+        ]
+    )
+    lines.extend(["    }", "  }", "}"])
     return "\n".join(lines)
 
 
@@ -1339,6 +1381,9 @@ def _make_kda_verify_kernel(
 
     probe_rows = PROBE_ROWS
     pair_stride, diag_stride = _gram_strides(window_size)
+    fold_short = [w for w in FOLD_SHORT_WINDOWS if w < window_size]
+    fold_first = fold_short[0] if fold_short else None
+    fold_second = fold_short[1] if len(fold_short) > 1 else None
 
     @T.macro
     def _cast(dst, src, count):
@@ -1395,14 +1440,11 @@ def _make_kda_verify_kernel(
         T.ascend_set_flag("MTE2_V", 6)
 
     @T.macro
-    def _fold_run(src, state_row, buf, buf_flag, row_base, corr, meta, push_d, keys, zero, fold_len):
-        T.ascend_wait_flag("MTE2_V", 6)
-        meta[0] = fold_len
-        meta[1] = row_base
+    def _fold_body(name, buf, push_d, keys, corr, meta, zero):
         T.evaluate(
             T.call_extern(
                 "handle",
-                "kda_fold",
+                name,
                 T.access_ptr(buf, "rw"),
                 T.access_ptr(push_d, "rw"),
                 T.access_ptr(keys, "rw"),
@@ -1411,6 +1453,20 @@ def _make_kda_verify_kernel(
                 T.access_ptr(zero, "r"),
             )
         )
+
+    @T.macro
+    def _fold_run(src, state_row, buf, buf_flag, row_base, corr, meta, push_d, keys, zero, fold_len):
+        T.ascend_wait_flag("MTE2_V", 6)
+        meta[0] = fold_len
+        meta[1] = row_base
+        if fold_first is None:
+            _fold_body("kda_fold", buf, push_d, keys, corr, meta, zero)
+        elif fold_len <= fold_first:
+            _fold_body(f"kda_fold_w{fold_first}", buf, push_d, keys, corr, meta, zero)
+        elif fold_second is not None and fold_len <= fold_second:
+            _fold_body(f"kda_fold_w{fold_second}", buf, push_d, keys, corr, meta, zero)
+        else:
+            _fold_body("kda_fold", buf, push_d, keys, corr, meta, zero)
         T.ascend_set_flag("V_MTE3", 8)
         T.ascend_wait_flag("V_MTE3", 8)
         T.copy(
@@ -1546,18 +1602,17 @@ def _make_kda_verify_kernel(
             ("o_ub", "float"),
         ],
     )
-    source = source + _source_function(
-        "kda_fold",
-        FOLD_SOURCE,
-        [
-            ("state_fold", "float"),
-            ("push_D", "float"),
-            ("key_fold", "float"),
-            ("correction_fold", "float"),
-            ("fold_meta", "int32_t"),
-            ("fold_zero", "float"),
-        ],
-    )
+    FOLD_PARAMS = [
+        ("state_fold", "float"),
+        ("push_D", "float"),
+        ("key_fold", "float"),
+        ("correction_fold", "float"),
+        ("fold_meta", "int32_t"),
+        ("fold_zero", "float"),
+    ]
+    source = source + _source_function("kda_fold", FOLD_SOURCE, FOLD_PARAMS)
+    for short_window in fold_short:
+        source = source + _source_function(f"kda_fold_w{short_window}", _make_fold_source(short_window), FOLD_PARAMS)
     source = source + _source_function(
         "kda_push_prepare",
         PUSH_SOURCE,
