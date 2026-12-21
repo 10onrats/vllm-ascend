@@ -133,9 +133,14 @@ class VerifyKernel(AscendTileLangJitKernel[VerifyCompileKey]):
 
 
 class KDAParallelVerify:
-    """Worker-owned scratch for the Verify probes and projections, shared by
-    every layer on the model stream; the resource is fetched per launch so
-    each ubatch and lane gets its own slot."""
+    """Use worker scratch for ordered Verify launches in one execution slot.
+
+    Probes and projections are temporary within a kernel, unlike the per-layer
+    records read by Commit. WorkspaceManager separates ubatches and lanes;
+    layers on the model execution stream can reuse its two scratch views.
+    Fetch the persistent resource for every launch to select the current slot.
+    Its storage is independent of other operators' growable worker scratch.
+    """
 
     def __init__(self, capacity: int, heads: int, window: int, device: torch.device):
         self.capacity, self.heads, self.window = capacity, heads, window
@@ -157,8 +162,11 @@ class KDAParallelVerify:
         )
 
     def output(self, value: torch.Tensor) -> torch.Tensor | None:
-        """Borrow output storage until the next Verify in this slot; the model
-        consumes the result on the stream before then."""
+        """Borrow output storage until the next Verify in this execution slot.
+
+        Kimi consumes the result on the model stream before the next layer.
+        Workspace lanes and ubatches retain separate addresses for replay.
+        """
         if (
             value.ndim != 4
             or value.shape[0] != 1
@@ -405,8 +413,11 @@ def _launch_kda_recoverssm_verify(
     *,
     owner: KDAParallelVerify,
 ) -> torch.Tensor | None:
-    """Launch TileLang Verify, or return None so the caller falls back with the
-    checkpoint and per-layer records untouched."""
+    """Launch TileLang Verify, or return None for the Kimi caller to fall back.
+
+    Unsupported inputs and capture-time specialization misses leave the
+    checkpoint and per-layer records untouched. Scratch belongs to the worker.
+    """
     if owner.window != spec_query_len:
         return None
     return owner(
@@ -432,8 +443,11 @@ def _launch_kda_recoverssm_verify(
 
 
 def prepare_kda_verify(layers: Sequence[object]) -> None:
-    """Bind a scratch owner to each eligible layer's correction tensor before
-    memory profiling; the tensor's values and layout are unchanged."""
+    """Reserve scratch/output for selected KDA layers before memory profiling.
+
+    The correction tensor owns the prepared object for its lifetime. Runtime
+    only reads this private attribute; tensor values and layout are unchanged.
+    """
     if not (HAS_TILELANG and is_950() and find_spec("tilelang.ascend") is not None):
         return
     for layer in layers:
@@ -730,8 +744,16 @@ def kda_recoverssm_verify(
     decay_cache: torch.Tensor,
     normalized_key_cache: torch.Tensor,
 ) -> torch.Tensor:
-    """Verify with the bound TileLang kernel or the Triton fallback. A staged
-    replay never falls back: only the fused kernel folds the pending rows."""
+    """Verify with the prepared worker backend or the Triton fallback.
+
+    Worker setup attaches private Python metadata to the correction tensor;
+    no addresses or process-global registry are used. Views/clones without
+    this binding use the existing verifier. A default output is borrowed
+    until the next Verify in this workspace execution slot.
+
+    A staged replay never takes the fallback: only this kernel folds the
+    pending rows and routes the step's records.
+    """
     arguments = (
         q,
         k,
@@ -800,8 +822,10 @@ def _make_record_pack_source(window_size: int) -> str:
 
 
 def _make_preprocess_source(window_size: int, use_lower_bound: bool) -> str:
-    """Fused Q/K L2-norm, dt_bias, gate, per-step decay d_t and cumprod expG.
-    Every d_t lands in G_ub for the Gram tables and the decay cache."""
+    """Zero-V2S fused Q/K L2-norm + dt_bias + Gate + step decay d_t + cumprod expG + P_ub.
+    Stores ALL d_0..d_{T-1} = exp(gate[0..T-1]) into G_ub[0..T-1] (ready for both Gram
+    and optional PR #1 `decay_cache`), and normalized_k into k_hat (ready for `normalized_key_cache`).
+    """
     # Normalize all tokens before Cube consumes their decayed Q/K probes.
     lines = [
         "{",
