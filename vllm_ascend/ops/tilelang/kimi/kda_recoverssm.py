@@ -53,9 +53,6 @@ VERIFY_OWNER_ATTRIBUTE = "_ascend_tilelang_kda_verify"
 # The reverse map stores record slots, where 0 is valid. NULL_BLOCK_ID
 # cannot be its empty marker: upstream defines it as 0 for the state caches.
 NO_REPLAY_SLOT = -1
-# Below this many tasks per core, spreading the fold over the requests costs
-# more in state-read latency than the balance saves.
-BALANCE_MIN_TASKS_PER_CORE = 24
 
 
 def _gram_strides(window_size: int) -> tuple[int, int]:
@@ -1760,14 +1757,6 @@ def _make_kda_verify_kernel(
                 if rem_pairs == 0
                 else cube_id * base_pairs + T.if_then_else(cube_id < rem_pairs, cube_id, rem_pairs)
             )
-            # A core's fold rows all come from one request unless the pairs are
-            # spread over the requests, so a skewed acceptance leaves half the
-            # cores folding everything. Spread the pairs when each core's fold
-            # share is large enough to repay the strided state reads.
-            balance_fold = use_replay and total_tasks // actual_aic >= BALANCE_MIN_TASKS_PER_CORE
-            pair_step = actual_aic if balance_fold else 1
-            if balance_fold:
-                pair_start = cube_id
             with T.Cube():
                 # FIX completion releases each accumulator before the next GEMM.
                 T.ascend_set_flag("FIX_M", 0)
@@ -1799,7 +1788,7 @@ def _make_kda_verify_kernel(
                     # token means "both tiles landed".
                     T.ascend_cross_core_set_flag(2, "PIPE_MTE2", 6)
                 if my_pairs > 1:
-                    t1 = t0 + 2 * pair_step
+                    t1 = t0 + 2
                     pt0_1 = t1
                     _prefetch_state(
                         checkpoint_ptr,
@@ -1825,7 +1814,7 @@ def _make_kda_verify_kernel(
                         T.ascend_cross_core_set_flag(2, "PIPE_MTE2", 6)
                 for p in T.serial(my_pairs):
                     buffer_slot = p % 2
-                    t0 = 2 * (pair_start + pair_step * p)
+                    t0 = 2 * (pair_start + p)
                     tid0 = t0
                     tid1 = t0 + 1
                     s0 = state_indices_ptr[tid0 // num_heads]
@@ -1861,7 +1850,7 @@ def _make_kda_verify_kernel(
                         T.ascend_wait_flag("MTE1_MTE2", 0)
                     # The tile this GEMM just released is refilled for pair p+2.
                     if p + 2 < my_pairs:
-                        ntid0 = t0 + 4 * pair_step
+                        ntid0 = t0 + 4
                         if buffer_slot == 0:
                             _prefetch_state(
                                 checkpoint_ptr,
@@ -1897,7 +1886,7 @@ def _make_kda_verify_kernel(
                         T.ascend_set_flag("M_FIX", 1)
                         T.ascend_wait_flag("MTE1_MTE2", 1)
                     if p + 2 < my_pairs:
-                        ntid1 = t0 + 4 * pair_step + 1
+                        ntid1 = t0 + 5
                         if even_tasks or ntid1 < total_tasks:
                             if buffer_slot == 0:
                                 _prefetch_state(
@@ -2046,7 +2035,7 @@ def _make_kda_verify_kernel(
                 for step in T.serial(my_pairs + 1):
                     if step < my_pairs:
                         cur_slot = step % 2
-                        cur_tid = 2 * (pair_start + pair_step * step) + vector_id
+                        cur_tid = 2 * (pair_start + step) + vector_id
                         cur_in_bounds = True if even_tasks else cur_tid < total_tasks
                         if use_replay:
                             # One Cube token per pair: its GM read of this
@@ -2121,7 +2110,7 @@ def _make_kda_verify_kernel(
                                             )
                                 T.ascend_set_flag("MTE3_V", 0)
                         if step + 1 < my_pairs:
-                            next_tid = 2 * (pair_start + pair_step * (step + 1)) + vector_id
+                            next_tid = 2 * (pair_start + step + 1) + vector_id
                             if even_tasks or next_tid < total_tasks:
                                 next_request = next_tid // num_heads
                                 next_head = next_tid % num_heads
@@ -2437,7 +2426,7 @@ def _make_kda_verify_kernel(
                     if step > 0:
                         prev_p = step - 1
                         prev_slot = prev_p % 2
-                        prev_tid = 2 * (pair_start + pair_step * prev_p) + vector_id
+                        prev_tid = 2 * (pair_start + prev_p) + vector_id
                         if prev_slot == 0:
                             T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 2)
                         else:
@@ -2594,7 +2583,7 @@ def _make_kda_verify_kernel(
                                 T.ascend_set_flag("MTE3_V", 2)
                     if step < my_pairs:
                         cur_slot_g = step % 2
-                        cur_tid_g = 2 * (pair_start + pair_step * step) + vector_id
+                        cur_tid_g = 2 * (pair_start + step) + vector_id
                         if even_tasks or cur_tid_g < total_tasks:
                             if state_indices_ptr[cur_tid_g // num_heads] > null_block_id:
                                 if cur_slot_g == 0:
