@@ -123,6 +123,12 @@ def _profiler_options() -> dict:
 
 
 def acceptance_counts(pattern: str, batch: int, spec_query_len: int) -> list[int]:
+    if pattern.startswith("accept "):
+        # Spread rate * window over the rows so the mean matches the label.
+        rate = float(pattern.split()[1])
+        total = int(rate * spec_query_len * batch + 0.5)
+        base, extra = divmod(total, batch)
+        return [base + (1 if index < extra else 0) for index in range(batch)]
     if pattern == "full":
         return [spec_query_len] * batch
     if pattern == "mixed ramp":
@@ -656,6 +662,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--filter", type=str, help="substring filter for case labels")
     parser.add_argument(
+        "--accept",
+        type=float,
+        help="mean accepted fraction of the window (0..1) instead of the fixed patterns",
+    )
+    parser.add_argument(
         "--only",
         choices=["immediate", "tilelang"],
         help="run a single path to isolate a kernel or a driver problem",
@@ -697,7 +708,10 @@ def parse_args() -> argparse.Namespace:
         help="'triton' forces the stock Triton commit for the tilelang path too;"
         " 'tilelang' keeps the TileLang commit for the immediate path too",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.accept is not None and not 0.0 <= args.accept <= 1.0:
+        parser.error("--accept expects a fraction in [0, 1]")
+    return args
 
 
 def shape_label(shape: tuple) -> str:
@@ -799,8 +813,9 @@ def main() -> None:
         elif args.heads is not None:
             batch, layers, _, key_dim, value_dim, query_len = SHAPES[0]
             shapes = ((batch, layers, args.heads, key_dim, value_dim, query_len),)
+        patterns = (f"accept {args.accept:g}",) if args.accept is not None else PATTERNS
         for shape in shapes:
-            for pattern in PATTERNS:
+            for pattern in patterns:
                 label = f"{shape_label(shape)} {pattern}"
                 if args.filter and args.filter not in label:
                     continue
