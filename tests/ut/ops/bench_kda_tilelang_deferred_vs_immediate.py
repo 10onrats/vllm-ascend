@@ -2,13 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Immediate (Triton) vs TileLang deferred RecoverSSM step latency.
 
-Two serving paths from this checkout, timed per engine step:
+The serving paths from this checkout, timed per engine step:
 
 * ``immediate``: the stock Triton verify per layer plus the full Triton
   state commit (the commit kernel folds the accepted records in).
 * ``tilelang``: the TileLang fused-replay verify per layer (it folds the
   previous step's pending records in-kernel) plus the TileLang commit for
   whatever rows the per-row gate folded on the spot.
+* ``production``: the stock TileLang verify plus the framework's commit. In
+  ``--cache-mode align`` (prefix caching) that is the Triton aligned commit,
+  and the rows near a mamba block boundary commit at once as in serving.
 
 Protocol (from the deferred RecoverSSM benches): each path runs two
 order-balanced ABBA executions per pair, each case settles the card with
@@ -105,6 +108,17 @@ TRACE_ROOT = "npu_profile_trace"
 TRACE_CSVS = ("kernel_details.csv", "op_summary.csv")
 VERIFY_MARKS = ("recoverssm_verify", "kda_recoverssm_verify_cube")
 COMMIT_MARKS = ("commit_kda_state", "kda_commit")
+# The plan kernel refills these every commit; the gate then masks the
+# deferred rows, so a measured execution restores them first.
+PLAN_BUFFERS = (
+    "commit_lens",
+    "final_state_indices",
+    "state_commit_lens",
+    "boundary_commit_lens",
+    "boundary_state_indices",
+    "boundary_recovery_lens",
+)
+PATHS = ("immediate", "production", "tilelang")
 
 
 def _profiler_options() -> dict:
@@ -140,6 +154,33 @@ def acceptance_counts(pattern: str, batch: int, spec_query_len: int) -> list[int
     raise ValueError(f"unknown acceptance pattern: {pattern}")
 
 
+def align_positions(batch: int, block_size: int) -> torch.Tensor:
+    """Each row's computed tokens within its mamba block, spread over the
+    block so the eager share matches a steady-state serving step."""
+    return (2 * torch.arange(batch) + 1) * block_size // (2 * batch)
+
+
+def boundary_eager_mask(positions: torch.Tensor, spec_query_len: int, block_size: int) -> torch.Tensor:
+    """Rows whose step window reaches a block boundary commit at once (the
+    fused replay writes no boundary snapshot); the metadata builder's margin."""
+    margin = 2 * spec_query_len
+    low = positions - margin
+    high = positions + spec_query_len + margin
+    near = (low < 0) | (low.clamp(min=0) // block_size != high // block_size)
+    return near.to(torch.int32)
+
+
+@dataclass
+class AlignPlan:
+    """The align-mode (prefix caching) commit metadata of one case."""
+
+    request_indices: torch.Tensor
+    block_table: torch.Tensor
+    num_computed_tokens: torch.Tensor
+    block_size: int
+    eager: torch.Tensor
+
+
 @dataclass
 class Case:
     label: str
@@ -162,10 +203,11 @@ class Case:
     plan: tuple[torch.Tensor, ...] | None = field(default=None, repr=False)
     shape: tuple = ()
     pattern: str = ""
+    align: AlignPlan | None = None
 
     def launch_verify_layer(self, layer) -> None:
         records = layer.recoverssm_records
-        verify = tilelang_verify_call if self.label == "tilelang" else kda_recoverssm_verify
+        verify = tilelang_verify_call if self.label != "immediate" else kda_recoverssm_verify
         verify(
             *layer.verify_inputs,
             layer.gate_lower_bound,
@@ -189,12 +231,22 @@ class Case:
         # the framework's own Ascend 950 upgrade, so both combinations of
         # verify and commit implementations stay measurable.
         saved = recoverssm_module.HAS_TILELANG
-        if self.commit_impl == "triton" or (
-            self.label == "immediate" and self.commit_impl != "tilelang"
-        ):
+        if self.commit_impl == "triton" or (self.label == "immediate" and self.commit_impl != "tilelang"):
             recoverssm_module.HAS_TILELANG = False
         try:
-            self.context.commit(self.counts, self.indices, self.starts)
+            align = self.align
+            if align is None:
+                self.context.commit(self.counts, self.indices, self.starts)
+            else:
+                self.context.commit(
+                    self.counts,
+                    self.indices,
+                    self.starts,
+                    request_indices=align.request_indices,
+                    block_table=align.block_table,
+                    num_computed_tokens=align.num_computed_tokens,
+                    mamba_block_size=align.block_size,
+                )
         finally:
             recoverssm_module.HAS_TILELANG = saved
 
@@ -204,7 +256,13 @@ class Case:
             # Identity slots, exactly what a pure speculative decode step
             # stages; the counts the previous commit deferred are the replay
             # lens the verify wrapper injects below.
-            replay.stage(self.indices.shape[0], None, self.indices, None)
+            align = self.align
+            replay.stage(
+                self.indices.shape[0],
+                None if align is None else align.request_indices,
+                self.indices,
+                None if align is None else align.eager,
+            )
 
     def step(self, stage_sync: bool = False) -> None:
         """One engine step (warmup only): stage, verify, then commit.
@@ -226,18 +284,12 @@ class Case:
 
     def snapshot_plan(self) -> None:
         context = self.context
-        self.plan = (
-            context.commit_lens.clone(),
-            context.final_state_indices.clone(),
-        )
+        self.plan = tuple(getattr(context, name).clone() for name in PLAN_BUFFERS)
 
     def arm_replay(self) -> None:
         context = self.context
-        for saved, current in zip(
-            self.plan,
-            (context.commit_lens, context.final_state_indices),
-        ):
-            current.copy_(saved)
+        for saved, name in zip(self.plan, PLAN_BUFFERS):
+            getattr(context, name).copy_(saved)
 
     def reset_state(self) -> None:
         for layer, (initial_state, initial_conv) in zip(self.layers, self.resets):
@@ -259,7 +311,10 @@ class Case:
         self.stage()
         torch.npu.synchronize()
         staged = replay.lens[: self.indices.shape[0]]
-        expects_fold = bool((self.counts > 0).any().item())
+        deferred = torch.ones_like(self.counts, dtype=torch.bool)
+        if self.align is not None:
+            deferred = self.align.eager == 0
+        expects_fold = bool(((self.counts > 0) & deferred).any().item())
         if expects_fold and not bool((staged > 0).any().item()):
             raise RuntimeError(
                 f"deferred plan for {self.shape} {self.pattern} staged no pending fold"
@@ -288,13 +343,16 @@ def build_case(
     seed: int | None = None,
     scale: float = 1.0,
     warm_replay_only: bool = False,
+    align: bool = False,
+    block_size: int = 128,
 ) -> Case:
     batch, shape_layers, heads, key_dim, value_dim, spec_query_len = shape
     num_layers = num_layers or shape_layers
     if key_dim != value_dim:
         raise ValueError("the table only covers square K/V heads")
     device, dtype = "npu", torch.bfloat16
-    slots = batch + 2
+    # Align mode gives every row a second block for the boundary commit.
+    slots = 2 * batch + 2 if align else batch + 2
     page_stride = SERVING_PAGE_STRIDE.get(heads)
     wide_stride = None if page_stride is None else 2 * page_stride
     torch.manual_seed(20261126 + num_layers if seed is None else seed)
@@ -311,6 +369,17 @@ def build_case(
         dtype=torch.int32,
         device=device,
     )
+    align_plan = None
+    if align:
+        block_table = torch.stack((torch.arange(1, batch + 1), torch.arange(batch + 1, 2 * batch + 1)), dim=1)
+        positions = align_positions(batch, block_size)
+        align_plan = AlignPlan(
+            request_indices=torch.arange(batch, dtype=torch.int32, device=device),
+            block_table=block_table.to(torch.int32).to(device),
+            num_computed_tokens=positions.to(torch.int32).to(device),
+            block_size=block_size,
+            eager=boundary_eager_mask(positions, spec_query_len, block_size).to(device),
+        )
     layers, outputs, resets = [], [], []
     for _ in range(num_layers):
         state = allocate(
@@ -321,22 +390,14 @@ def build_case(
         state.copy_(torch.randn(state.shape, dtype=torch.float32, device=device) * 0.05 * scale)
         # TileLang verify and commit require dense record caches; the serving
         # page-stride views live only in the checkpoint pool.
-        correction = torch.empty(
-            (slots, heads, spec_query_len, value_dim), dtype=torch.float32, device=device
-        )
-        correction.copy_(
-            torch.randn(correction.shape, dtype=torch.float32, device=device) * 0.05 * scale
-        )
+        correction = torch.empty((slots, heads, spec_query_len, value_dim), dtype=torch.float32, device=device)
+        correction.copy_(torch.randn(correction.shape, dtype=torch.float32, device=device) * 0.05 * scale)
         kg = torch.empty((slots, heads, spec_query_len, 2 * key_dim), dtype=dtype, device=device)
         kg.copy_(torch.randn(kg.shape, dtype=dtype, device=device) * 0.1 * scale)
-        decay = torch.empty(
-            (slots, heads, spec_query_len, key_dim), dtype=torch.bfloat16, device=device
-        )
+        decay = torch.empty((slots, heads, spec_query_len, key_dim), dtype=torch.bfloat16, device=device)
         decay.copy_(torch.rand(decay.shape, dtype=dtype, device=device))
         normalized_key = torch.empty_like(decay)
-        normalized_key.copy_(
-            torch.randn(normalized_key.shape, dtype=dtype, device=device) * 0.05 * scale
-        )
+        normalized_key.copy_(torch.randn(normalized_key.shape, dtype=dtype, device=device) * 0.05 * scale)
         conv = allocate(
             (slots, 3 * heads * key_dim, spec_query_len + 2),
             dtype,
@@ -346,13 +407,8 @@ def build_case(
         stored_conv = conv if is_conv_state_dim_first() else conv.transpose(-1, -2)
         # Kimi serves Q/K/V packed in one projection with raw_g separate; the
         # TileLang fast path requires exactly this layout (or it falls back).
-        qkv = torch.randn(
-            1, batch * spec_query_len, 3 * heads * key_dim, dtype=dtype, device=device
-        )
-        q, k, v = (
-            part.view(1, batch * spec_query_len, heads, key_dim)
-            for part in qkv.split(heads * key_dim, dim=-1)
-        )
+        qkv = torch.randn(1, batch * spec_query_len, 3 * heads * key_dim, dtype=dtype, device=device)
+        q, k, v = (part.view(1, batch * spec_query_len, heads, key_dim) for part in qkv.split(heads * key_dim, dim=-1))
         raw_g = torch.randn(1, batch * spec_query_len, heads, key_dim, dtype=dtype, device=device)
         raw_beta = torch.randn(1, batch * spec_query_len, heads, dtype=dtype, device=device)
         a_log = torch.randn(heads, device=device) * 0.1
@@ -380,18 +436,16 @@ def build_case(
         layers.append(layer)
         outputs.append(layer.verify_out)
         resets.append((state.clone(), stored_conv.clone()))
-    context = KDARecoverSSMCommitContext.create(
-        layers, spec_query_len=spec_query_len, max_num_reqs=batch
-    )
-    if label == "tilelang":
+    context = KDARecoverSSMCommitContext.create(layers, spec_query_len=spec_query_len, max_num_reqs=batch)
+    if label != "immediate":
         tilelang_verify.prepare_kda_verify(layers)
         # Warm only the keys this case launches: full warmup would compile
         # every (batch, stride, replay) combination for 20+ minutes.
         heads_dim = heads * 128
-        keys = [
-            VerifyCompileKey(batch, True, indices.stride(0), heads_dim, True, replay)
-            for replay in ((True,) if warm_replay_only else (False, True))
-        ]
+        replays = {"production": (False,), "tilelang": (False, True)}
+        if warm_replay_only:
+            replays = {**replays, "tilelang": (True,)}
+        keys = [VerifyCompileKey(batch, True, indices.stride(0), heads_dim, True, replay) for replay in replays[label]]
         registry = JitWarmupRegistry(None)
         with registry.activate():
             # The commit kernel's one-time TileLang build must sit inside the
@@ -399,13 +453,9 @@ def build_case(
             tilelang_verify.prepare_tilelang_commit(context)
             commit_key = tilelang_verify._tilelang_commit_key(context, indices.stride(0))
             context.tilelang_commit["kernel"].register_warmup((commit_key,))
-            tilelang_verify.register_kda_verify(
-                {str(index): layer for index, layer in enumerate(layers)}, keys=keys
-            )
+            tilelang_verify.register_kda_verify({str(index): layer for index, layer in enumerate(layers)}, keys=keys)
         registry.warmup()
-        owner = getattr(
-            layers[0].recoverssm_records.correction, tilelang_verify.VERIFY_OWNER_ATTRIBUTE, None
-        )
+        owner = getattr(layers[0].recoverssm_records.correction, tilelang_verify.VERIFY_OWNER_ATTRIBUTE, None)
         if owner is None or owner.kernel is None:
             raise RuntimeError(
                 "TileLang KDA verify layout was rejected (window must be 2.."
@@ -424,6 +474,7 @@ def build_case(
         resets=resets,
         shape=shape,
         pattern=pattern,
+        align=align_plan,
     )
 
 
@@ -496,10 +547,7 @@ def _read_kernel_rows(path: str) -> list[tuple[str, float, float]]:
     marks = VERIFY_MARKS + COMMIT_MARKS
     name_col = None
     for col in range(len(records[0])):
-        if any(
-            len(record) > col and any(mark in record[col] for mark in marks)
-            for record in records[1:]
-        ):
+        if any(len(record) > col and any(mark in record[col] for mark in marks) for record in records[1:]):
             name_col = col
             break
     duration_col = start_col = None
@@ -517,11 +565,7 @@ def _read_kernel_rows(path: str) -> list[tuple[str, float, float]]:
         name = record[name_col]
         if not any(mark in name for mark in marks):
             continue
-        start = (
-            float(record[start_col])
-            if start_col is not None and len(record) > start_col
-            else float(position)
-        )
+        start = float(record[start_col]) if start_col is not None and len(record) > start_col else float(position)
         rows.append((name, float(record[duration_col]), start))
     return rows
 
@@ -552,10 +596,7 @@ def _assign_rows(rows: list[tuple[str, float, float]], sequence: list[str]) -> d
             position += 1
         records[label].append((verify, commit_us))
     if position != len(rows):
-        raise RuntimeError(
-            f"the trace holds {len(rows)} measured kernels but the run"
-            f" sequence accounts for {position}"
-        )
+        raise RuntimeError(f"the trace holds {len(rows)} measured kernels but the run sequence accounts for {position}")
     return records
 
 
@@ -584,6 +625,8 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
             not args.no_defer,
             args.commit,
             warm_replay_only=not args.no_defer,
+            align=args.cache_mode == "align",
+            block_size=args.block_size,
         )
         for label in wanted
     )
@@ -632,8 +675,8 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
     # this order, which is how rows are attributed to a path.
     sequence = []
     for _ in range(args.pairs):
-        if wanted == ["immediate", "tilelang"]:
-            sequence += ["immediate", "tilelang", "tilelang", "immediate"]
+        if len(wanted) == 2:
+            sequence += [wanted[0], wanted[1], wanted[1], wanted[0]]
         else:
             sequence += wanted * 4
     by_label = {case.label: case for case in cases}
@@ -662,9 +705,7 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--pairs", type=int, default=12, help="order-balanced ABBA pairs per case"
-    )
+    parser.add_argument("--pairs", type=int, default=12, help="order-balanced ABBA pairs per case")
     parser.add_argument(
         "--settle",
         type=float,
@@ -679,8 +720,22 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--only",
-        choices=["immediate", "tilelang"],
-        help="run a single path to isolate a kernel or a driver problem",
+        type=str,
+        help="comma-separated paths among immediate, production, tilelang;"
+        " the table compares the first against the last",
+    )
+    parser.add_argument(
+        "--cache-mode",
+        choices=["none", "align"],
+        default="none",
+        help="'align' is the prefix-caching serving layout: a mamba block"
+        " table, and only the rows near a block boundary commit at once",
+    )
+    parser.add_argument(
+        "--block-size",
+        type=int,
+        default=128,
+        help="mamba block size for --cache-mode align (serving's --block-size)",
     )
     parser.add_argument(
         "--no-sync-steps",
@@ -722,6 +777,10 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.accept is not None and not 0.0 <= args.accept <= 1.0:
         parser.error("--accept expects a fraction in [0, 1]")
+    if args.only is not None:
+        labels = args.only.split(",")
+        if len(set(labels)) != len(labels) or any(label not in PATHS for label in labels):
+            parser.error(f"--only expects distinct paths among {', '.join(PATHS)}")
     return args
 
 
@@ -770,10 +829,7 @@ def measure_sweep(args: argparse.Namespace, shapes: tuple) -> None:
                 if name == "defer fused":
                     fused_split = (verify_us, commit_us)
         cells = [f"| {shape_label(shape):>15}"]
-        cells += [
-            "| n/a" if totals.get(name) is None else f"| {totals[name]:10.2f} µs"
-            for name, _, _ in configs
-        ]
+        cells += ["| n/a" if totals.get(name) is None else f"| {totals[name]:10.2f} µs" for name, _, _ in configs]
         base, fused = totals.get("all-Triton"), totals.get("defer fused")
         cells.append("| n/a" if not base or fused is None else f"| {(base - fused) / base * 100:14.2f}%")
         print(" ".join(cells) + " |", flush=True)
@@ -793,16 +849,18 @@ def main() -> None:
     # a hang identifies itself instead of looking like a frozen progress bar.
     faulthandler.dump_traceback_later(180, repeat=True)
     print(f"operators: {recoverssm_module.__file__}")
-    print("immediate: stock Triton verify + full Triton state commit")
-    print("tilelang : TileLang fused-replay verify + TileLang commit")
+    print("immediate : stock Triton verify + the Triton state commit")
+    print("tilelang  : TileLang fused-replay verify + the commit of the rows its gate kept")
+    print("production: stock TileLang verify + the framework's commit")
+    if args.cache_mode == "align":
+        print(f"cache     : align mode (prefix caching), mamba block size {args.block_size}")
     if args.commit == "triton":
         print("commit   : Triton commit forced for every path (--commit triton)")
     elif args.commit == "tilelang":
         print("commit   : TileLang commit forced for every path (--commit tilelang)")
     print(f"timing: torch_npu.profiler kernel durations (traces in {TRACE_ROOT}/)")
     print(
-        f"{args.pairs} ABBA pairs ({2 * args.pairs} executions per path),"
-        f" {args.settle:.1f}s settle per case",
+        f"{args.pairs} ABBA pairs ({2 * args.pairs} executions per path), {args.settle:.1f}s settle per case",
         flush=True,
     )
     if args.sweep is not None:
@@ -825,6 +883,8 @@ def main() -> None:
             batch, layers, _, key_dim, value_dim, query_len = SHAPES[0]
             shapes = ((batch, layers, args.heads, key_dim, value_dim, query_len),)
         patterns = (f"accept {args.accept:g}",) if args.accept is not None else PATTERNS
+        wanted = args.only.split(",") if args.only else ["immediate", "tilelang"]
+        base, ours = wanted[0], wanted[-1]
         for shape in shapes:
             for pattern in patterns:
                 label = f"{shape_label(shape)} {pattern}"
@@ -838,45 +898,33 @@ def main() -> None:
                         flush=True,
                     )
                 stats = measure_case(args, shape, pattern)
-                imm = stats.get("immediate")
-                deferred = stats.get("tilelang")
-                if imm is not None and deferred is not None:
-                    reduction = (imm[2] - deferred[2]) / imm[2] * 100
-                else:
-                    reduction = float("nan")
-                rows.append(
-                    (
-                        shape_label(shape),
-                        pattern,
-                        imm or (float("nan"),) * 3,
-                        deferred or (float("nan"),) * 3,
-                        reduction,
-                    )
-                )
+                reduction = (stats[base][2] - stats[ours][2]) / stats[base][2] * 100
+                rows.append((shape_label(shape), pattern, stats, reduction))
                 measured = " | ".join(
                     f"{name} verify {stats[name][0]:.2f} µs commit {stats[name][1]:.2f} µs"
                     f" total {stats[name][2]:.2f} µs"
-                    for name in ("immediate", "tilelang")
-                    if name in stats
+                    for name in wanted
                 )
-                print(f"{label}: {measured}", flush=True)
+                eager = ""
+                if args.cache_mode == "align":
+                    mask = boundary_eager_mask(align_positions(shape[0], args.block_size), shape[5], args.block_size)
+                    eager = f" (eager rows {int(mask.sum())}/{shape[0]})"
+                print(f"{label}: {measured}{eager}", flush=True)
     finally:
         torch.npu.synchronize()
         reset_workspace_manager()
         faulthandler.cancel_dump_traceback_later()
+    wanted = args.only.split(",") if args.only else ["immediate", "tilelang"]
+    metrics = ("verify / layer", "commit", "total")
     print(
-        "| B / L / H / Q | Acceptance | immediate verify / layer"
-        " | tilelang verify / layer | immediate commit | tilelang commit"
-        " | immediate total | tilelang total | Total reduction |"
+        "| B / L / H / Q | Acceptance |"
+        + "".join(f" {name} {metric} |" for metric in metrics for name in wanted)
+        + " Total reduction |"
     )
-    print("|---|---|---:|---:|---:|---:|---:|---:|---:|")
-    for label, pattern, imm, deferred, reduction in rows:
-        print(
-            f"| {label} | {pattern} | {imm[0]:.2f} | {deferred[0]:.2f}"
-            f" | {imm[1]:.2f} | {deferred[1]:.2f}"
-            f" | {imm[2]:.2f} | {deferred[2]:.2f}"
-            f" | {reduction:.2f}% |"
-        )
+    print("|---|---|" + "---:|" * (3 * len(wanted) + 1))
+    for label, pattern, stats, reduction in rows:
+        cells = "".join(f" {stats[name][index]:.2f} |" for index in range(3) for name in wanted)
+        print(f"| {label} | {pattern} |{cells} {reduction:.2f}% |")
 
 
 if __name__ == "__main__":
