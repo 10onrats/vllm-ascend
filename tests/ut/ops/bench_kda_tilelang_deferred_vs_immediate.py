@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Immediate (Triton) vs TileLang deferred RecoverSSM step latency.
+"""Serving (stock verify + framework commit) vs TileLang deferred RecoverSSM step latency.
 
-The serving paths from this checkout, timed per engine step:
+The paths from this checkout, timed per engine step (``production`` against
+``tilelang`` unless ``--only`` says otherwise):
 
 * ``immediate``: the stock Triton verify per layer plus the full Triton
   state commit (the commit kernel folds the accepted records in).
@@ -119,6 +120,9 @@ PLAN_BUFFERS = (
     "boundary_recovery_lens",
 )
 PATHS = ("immediate", "production", "tilelang")
+# The serving comparison: the stock verify plus the framework's commit
+# against the fused replay. The all-Triton path is opt-in.
+DEFAULT_PATHS = ("production", "tilelang")
 
 
 def _profiler_options() -> dict:
@@ -615,7 +619,7 @@ def _medians(records: list) -> tuple:
 
 @torch.inference_mode()
 def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
-    wanted = args.only.split(",") if args.only else ["immediate", "tilelang"]
+    wanted = args.only.split(",") if args.only else list(DEFAULT_PATHS)
     cases = tuple(
         build_case(
             shape,
@@ -721,14 +725,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--only",
         type=str,
-        help="comma-separated paths among immediate, production, tilelang;"
-        " the table compares the first against the last",
+        help="comma-separated paths among immediate, production, tilelang"
+        f" (default {','.join(DEFAULT_PATHS)}); the table compares the first against the last",
     )
     parser.add_argument(
         "--cache-mode",
         choices=["none", "align"],
-        default="none",
-        help="'align' is the prefix-caching serving layout: a mamba block"
+        default="align",
+        help="'align' (default) is the prefix-caching serving layout: a mamba block"
         " table, and only the rows near a block boundary commit at once",
     )
     parser.add_argument(
@@ -851,7 +855,7 @@ def main() -> None:
     print(f"operators: {recoverssm_module.__file__}")
     print("immediate : stock Triton verify + the Triton state commit")
     print("tilelang  : TileLang fused-replay verify + the commit of the rows its gate kept")
-    print("production: stock TileLang verify + the framework's commit")
+    print("production: stock TileLang verify + the framework's commit (serving without the defer)")
     if args.cache_mode == "align":
         print(f"cache     : align mode (prefix caching), mamba block size {args.block_size}")
     if args.commit == "triton":
@@ -883,7 +887,7 @@ def main() -> None:
             batch, layers, _, key_dim, value_dim, query_len = SHAPES[0]
             shapes = ((batch, layers, args.heads, key_dim, value_dim, query_len),)
         patterns = (f"accept {args.accept:g}",) if args.accept is not None else PATTERNS
-        wanted = args.only.split(",") if args.only else ["immediate", "tilelang"]
+        wanted = args.only.split(",") if args.only else list(DEFAULT_PATHS)
         base, ours = wanted[0], wanted[-1]
         for shape in shapes:
             for pattern in patterns:
@@ -914,7 +918,7 @@ def main() -> None:
         torch.npu.synchronize()
         reset_workspace_manager()
         faulthandler.cancel_dump_traceback_later()
-    wanted = args.only.split(",") if args.only else ["immediate", "tilelang"]
+    wanted = args.only.split(",") if args.only else list(DEFAULT_PATHS)
     metrics = ("verify / layer", "commit", "total")
     print(
         "| B / L / H / Q | Acceptance |"
