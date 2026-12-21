@@ -362,9 +362,14 @@ def build_case(
                 {str(index): layer for index, layer in enumerate(layers)}, keys=keys
             )
         registry.warmup()
-        owner = getattr(layers[0].recoverssm_records.correction, tilelang_verify.VERIFY_OWNER_ATTRIBUTE)
-        if owner.kernel is None:
-            raise RuntimeError("TileLang KDA verify layout was rejected; check the bench's record layouts")
+        owner = getattr(
+            layers[0].recoverssm_records.correction, tilelang_verify.VERIFY_OWNER_ATTRIBUTE, None
+        )
+        if owner is None or owner.kernel is None:
+            raise RuntimeError(
+                "TileLang KDA verify layout was rejected (window must be 2.."
+                f"{tilelang_verify.MAX_VERIFY_WINDOW}); check the bench's record layouts"
+            )
     return Case(
         defer=defer,
         label=label,

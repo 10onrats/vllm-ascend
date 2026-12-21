@@ -42,23 +42,15 @@ VERIFY_SUBCORES = 2
 VERIFY_QKV_PROJECTIONS = 3
 MAX_VERIFY_HEADS = 128  # Bound the beta staging buffers for the model-specific fast path.
 # The verify window is the speculative query length, so it covers draft
-# lengths 0..MAX_VERIFY_WINDOW - 1. The fused kernel's UB staging grows with
-# it; the commit gate below must stay in sync with what actually compiles.
-# Windows up to eight fill one 16-row Cube probe tile (both Q and K probes);
-# window nine doubles the tile to 32 rows and pads the Gram/Solve tables (see
-# _probe_rows and _gram_strides). A larger window would need its UB budget
-# and solve register pressure re-validated before the gate admits it.
-MAX_VERIFY_WINDOW = 9
+# lengths 0..MAX_VERIFY_WINDOW - 1. Eight is the most that fits one 16-row
+# Cube probe tile (both Q and K probes); a larger window keeps the stock
+# Triton verify, and the commit gate below must stay in sync with this.
+MAX_VERIFY_WINDOW = 8
 MAX_INDEX = torch.iinfo(torch.int32).max
 VERIFY_OWNER_ATTRIBUTE = "_ascend_tilelang_kda_verify"
 # The reverse map stores record slots, where 0 is valid. NULL_BLOCK_ID
 # cannot be its empty marker: upstream defines it as 0 for the state caches.
 NO_REPLAY_SLOT = -1
-
-
-def _probe_rows(window_size: int) -> int:
-    """Cube GEMM M tile: the 2 * window live probe rows padded to a 16-row multiple."""
-    return 16 if 2 * window_size <= PROBE_ROWS else 2 * PROBE_ROWS
 
 
 def _gram_strides(window_size: int) -> tuple[int, int]:
@@ -194,17 +186,14 @@ class KDAParallelVerify:
         return self._output_buffer()[:, : value.shape[1]]
 
     def _workspace(self) -> tuple[torch.Tensor, torch.Tensor]:
-        # The kernel ABI fixes the tile's row count, so a window that doubles
-        # the probe tile gets its own persistent workspace.
-        rows = _probe_rows(self.window)
-        shape = (self.cube_cores * VERIFY_SUBCORES, VERIFY_SLOTS, rows, HEAD_DIM)
+        shape = (self.cube_cores * VERIFY_SUBCORES, VERIFY_SLOTS, PROBE_ROWS, HEAD_DIM)
 
         def allocate():
             probes = torch.empty(shape, dtype=torch.float32, device=self.device)
             return probes, torch.empty_like(probes)
 
         return current_workspace_manager().get_persistent_resource(
-            ("ascend_kda_verify", self.device, self.cube_cores, rows), allocate
+            ("ascend_kda_verify", self.device, self.cube_cores, PROBE_ROWS), allocate
         )
 
     def _replay_placeholder(self) -> torch.Tensor:
@@ -646,7 +635,7 @@ def launch_tilelang_commit(
     every layer. Returns False when the layout is unsupported so the caller
     keeps the Triton commit.
     ``record_rows`` selects each row's record slot; None uses the row itself."""
-    if batch == 0 or context.spec_query_len > 8 or len(context.checkpoints) == 0:
+    if batch == 0 or context.spec_query_len > MAX_VERIFY_WINDOW or len(context.checkpoints) == 0:
         return False
     if not prepare_tilelang_commit(context):
         return False
@@ -1057,13 +1046,6 @@ def _make_correction_solve_source(window_size: int) -> str:
     """
     n_pairs = window_size * (window_size - 1) // 2
     pair_stride, diag_stride = _gram_strides(window_size)
-    # Past eight tokens the solve gets one vector scope per token. The single
-    # unrolled scope references 2 * n_pairs + 2 * window scalar table entries;
-    # at window nine (90 entries) the vector core feeds the later vaxpy
-    # instructions wrong scalars even though the tables in UB are correct.
-    # A per-token scope references at most 2 * window entries and re-reads
-    # the earlier corrections from c_ub.
-    per_token_scopes = window_size > PROBE_ROWS // 2
     lines = [
         "{",
         "  __ubuf__ float* akkp = (__ubuf__ float*)akk.data();",
@@ -1083,53 +1065,28 @@ def _make_correction_solve_source(window_size: int) -> str:
     ]
     c_decls = ", ".join(f"vc{t}" for t in range(window_size))
     for h_off in (0, 64):
-        if per_token_scopes:
-            base = 0
-            for t in range(window_size):
-                off = t * 128 + h_off
-                y_q_off = (window_size + t) * 128 + h_off
-                lines.append("  __VEC_SCOPE__ {")
-                lines.append("    auto pg32 = pset_b32(PAT_ALL);")
-                lines.append(f"    pto::RegTensor<float> vc{t}, vv, vp, vo, vs;")
-                lines.append(f"    vlds(vv, vfp, {off}, NORM);")
-                lines.append(f"    vlds(vp, yp, {off}, NORM);")
-                lines.append(f"    vsub(vc{t}, vv, vp, pg32, MODE_ZEROING);")
-                for s in range(t):
-                    lines.append(f"    vlds(vs, cp, {s * 128 + h_off}, NORM);")
-                    lines.append(f"    vaxpy(vc{t}, vs, akk_s[{base + s}], pg32);")
-                lines.append(f"    vmuls(vc{t}, vc{t}, b_s[{t}], pg32, MODE_ZEROING);")
-                lines.append(f"    vsts(vc{t}, cp, {off}, NORM_B32, pg32);")
-                lines.append(f"    vlds(vo, yp, {y_q_off}, NORM);")
-                for s in range(t):
-                    lines.append(f"    vlds(vs, cp, {s * 128 + h_off}, NORM);")
-                    lines.append(f"    vaxpy(vo, vs, aqk_s[{base + s}], pg32);")
-                lines.append(f"    vaxpy(vo, vc{t}, dq_s[{t}], pg32);")
-                lines.append(f"    vsts(vo, op, {off}, NORM_B32, pg32);")
-                lines.append("  }")
-                base += t
-        else:
-            lines.append("  __VEC_SCOPE__ {")
-            lines.append("    auto pg32 = pset_b32(PAT_ALL);")
-            lines.append(f"    pto::RegTensor<float> {c_decls};")
-            lines.append("    pto::RegTensor<float> vv, vp, vo;")
-            base = 0
-            for t in range(window_size):
-                off = t * 128 + h_off
-                y_q_off = (window_size + t) * 128 + h_off
-                lines.append(f"    vlds(vv, vfp, {off}, NORM);")
-                lines.append(f"    vlds(vp, yp, {off}, NORM);")
-                lines.append(f"    vsub(vc{t}, vv, vp, pg32, MODE_ZEROING);")
-                for s in range(t):
-                    lines.append(f"    vaxpy(vc{t}, vc{s}, akk_s[{base + s}], pg32);")
-                lines.append(f"    vmuls(vc{t}, vc{t}, b_s[{t}], pg32, MODE_ZEROING);")
-                lines.append(f"    vsts(vc{t}, cp, {off}, NORM_B32, pg32);")
-                lines.append(f"    vlds(vo, yp, {y_q_off}, NORM);")
-                for s in range(t):
-                    lines.append(f"    vaxpy(vo, vc{s}, aqk_s[{base + s}], pg32);")
-                lines.append(f"    vaxpy(vo, vc{t}, dq_s[{t}], pg32);")
-                lines.append(f"    vsts(vo, op, {off}, NORM_B32, pg32);")
-                base += t
-            lines.append("  }")
+        lines.append("  __VEC_SCOPE__ {")
+        lines.append("    auto pg32 = pset_b32(PAT_ALL);")
+        lines.append(f"    pto::RegTensor<float> {c_decls};")
+        lines.append("    pto::RegTensor<float> vv, vp, vo;")
+        base = 0
+        for t in range(window_size):
+            off = t * 128 + h_off
+            y_q_off = (window_size + t) * 128 + h_off
+            lines.append(f"    vlds(vv, vfp, {off}, NORM);")
+            lines.append(f"    vlds(vp, yp, {off}, NORM);")
+            lines.append(f"    vsub(vc{t}, vv, vp, pg32, MODE_ZEROING);")
+            for s in range(t):
+                lines.append(f"    vaxpy(vc{t}, vc{s}, akk_s[{base + s}], pg32);")
+            lines.append(f"    vmuls(vc{t}, vc{t}, b_s[{t}], pg32, MODE_ZEROING);")
+            lines.append(f"    vsts(vc{t}, cp, {off}, NORM_B32, pg32);")
+            lines.append(f"    vlds(vo, yp, {y_q_off}, NORM);")
+            for s in range(t):
+                lines.append(f"    vaxpy(vo, vc{s}, aqk_s[{base + s}], pg32);")
+            lines.append(f"    vaxpy(vo, vc{t}, dq_s[{t}], pg32);")
+            lines.append(f"    vsts(vo, op, {off}, NORM_B32, pg32);")
+            base += t
+        lines.append("  }")
     lines.append("}")
     return "\n".join(lines)
 
@@ -1322,18 +1279,11 @@ def _make_push_source(window_size: int) -> str:
             "  vdup(vz, 0.0f, pg32, MODE_ZEROING);",
         ]
     )
-    # Window nine doubles the probe tile, and unrolling its row loop would
-    # emit 162 copies of the dot-product body. Past the 16-row tile the loop
-    # stays rolled and computes its row offsets at runtime.
-    rolled_rows = probe_rows > PROBE_ROWS
-
-    def row_offset(r, pitch):
-        return f"r * {pitch}" if rolled_rows else str(r * pitch)
 
     def dot_rows(r):
         return [
-            f"    vlds(vp0, Pp, {row_offset(r, HEAD_DIM)}, NORM);",
-            f"    vlds(vp1, Pp, {row_offset(r, HEAD_DIM)} + 64, NORM);",
+            f"    vlds(vp0, Pp, {r * HEAD_DIM}, NORM);",
+            f"    vlds(vp1, Pp, {r * HEAD_DIM} + 64, NORM);",
             "    vmul(vt0, vp0, vn0, pg32, MODE_ZEROING);",
             "    vmul(vt1, vp1, vn1, pg32, MODE_ZEROING);",
             # The dot product sums every column, so the two half products
@@ -1342,7 +1292,7 @@ def _make_push_source(window_size: int) -> str:
             # over the scratch buffer, which serialized on UB->Scalar latency.
             "    vadd(vt0, vt0, vt1, pg32, MODE_ZEROING);",
             "    vcadd(vs0, vt0, pg32, MODE_ZEROING);",
-            f"    vsts(vs0, tp, {row_offset(r, t1_row)} + {pos}, ONEPT_B32, pg1);",
+            f"    vsts(vs0, tp, {r * t1_row} + {pos}, ONEPT_B32, pg1);",
         ]
 
     for pos in range(window_size):
@@ -1350,20 +1300,10 @@ def _make_push_source(window_size: int) -> str:
         lines.extend(
             [f"  if (fold_len > {pos}) {{", f"    vlds(vn0, np, {off}, NORM);", f"    vlds(vn1, np, {off + 64}, NORM);"]
         )
-        if rolled_rows:
-            lines.append(f"    for (uint16_t r = 0; r < {probe_rows}; ++r) {{")
-            lines.extend(dot_rows(0))
-            lines.append("    }")
-        else:
-            for r in range(probe_rows):
-                lines.extend(dot_rows(r))
+        for r in range(probe_rows):
+            lines.extend(dot_rows(r))
         lines.append("  } else {")
-        if rolled_rows:
-            lines.append(f"    for (uint16_t r = 0; r < {probe_rows}; ++r) {{")
-            lines.append(f"      vsts(vz, tp, r * {t1_row} + {pos}, ONEPT_B32, pg1);")
-            lines.append("    }")
-        else:
-            lines.extend(f"    vsts(vz, tp, {r * t1_row + pos}, ONEPT_B32, pg1);" for r in range(probe_rows))
+        lines.extend(f"    vsts(vz, tp, {r * t1_row + pos}, ONEPT_B32, pg1);" for r in range(probe_rows))
         lines.append("  }")
     lines.extend(
         [
@@ -1470,7 +1410,7 @@ def _make_kda_verify_kernel(
 ):
     import tilelang.ascend.language as T
 
-    probe_rows = _probe_rows(window_size)
+    probe_rows = PROBE_ROWS
     pair_stride, diag_stride = _gram_strides(window_size)
 
     @T.macro
