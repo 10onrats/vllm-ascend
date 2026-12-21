@@ -805,18 +805,16 @@ def parse_sweep(text: str) -> tuple:
 
 
 def measure_sweep(args: argparse.Namespace, shapes: tuple) -> None:
-    """One row per shape for the three verify/commit combinations."""
+    """One row per shape: the serving path against the fused replay."""
     configs = (
-        ("all-Triton", "immediate", "triton"),
-        ("TL commit", "immediate", "tilelang"),
+        ("production", "production", "auto"),
         ("defer fused", "tilelang", "auto"),
     )
     print(
-        f"| {'B / L / H / Q':>15} | {'all-Triton':>12} | {'TL commit':>12}"
-        f" | {'defer fused':>12} | {'fused vs Triton':>15} |",
+        f"| {'B / L / H / Q':>15} | {'production':>12} | {'defer fused':>12} | {'fused vs production':>19} |",
         flush=True,
     )
-    print("|---|---:|---:|---:|---:|", flush=True)
+    print("|---|---:|---:|---:|", flush=True)
     for shape in shapes:
         totals, fused_split = {}, None
         for name, only, commit in configs:
@@ -834,7 +832,7 @@ def measure_sweep(args: argparse.Namespace, shapes: tuple) -> None:
                     fused_split = (verify_us, commit_us)
         cells = [f"| {shape_label(shape):>15}"]
         cells += ["| n/a" if totals.get(name) is None else f"| {totals[name]:10.2f} µs" for name, _, _ in configs]
-        base, fused = totals.get("all-Triton"), totals.get("defer fused")
+        base, fused = totals.get("production"), totals.get("defer fused")
         cells.append("| n/a" if not base or fused is None else f"| {(base - fused) / base * 100:14.2f}%")
         print(" ".join(cells) + " |", flush=True)
         if fused_split is not None:
