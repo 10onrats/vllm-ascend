@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Kimi TileLang RecoverSSM Verify, including its public ABI and Cube/Vector
-kernel, the deferred-replay plan it folds in place (``KDADeferredReplay``),
-and the TileLang commit that folds eager (non-replayed) rows."""
+"""Kimi TileLang RecoverSSM verify, its deferred-replay plan and the TileLang commit."""
 
 # Evaluate PrimFunc annotations in factory scope so dynamic buffer extents
 # remain available to TileLang; postponed annotations lose those local names.
@@ -53,11 +51,7 @@ NO_REPLAY_SLOT = -1
 
 
 def _gram_strides(window_size: int) -> tuple[int, int]:
-    """Row pitch of the two half-Gram pair tables and of the two diagonal tables.
-
-    Both tables hold one copy per HEAD_DIM half, and the solve adds the two
-    copies elementwise, so the pitch only has to fit the window's entries.
-    """
+    """Row pitch of the half-Gram pair tables and of the diagonal tables."""
     pairs = window_size * (window_size - 1) // 2
     return max(32, (pairs + 7) // 8 * 8), max(8, (window_size + 7) // 8 * 8)
 
@@ -139,14 +133,9 @@ class VerifyKernel(AscendTileLangJitKernel[VerifyCompileKey]):
 
 
 class KDAParallelVerify:
-    """Use worker scratch for ordered Verify launches in one execution slot.
-
-    Probes and projections are temporary within a kernel, unlike the per-layer
-    records read by Commit. WorkspaceManager separates ubatches and lanes;
-    layers on the model execution stream can reuse its two scratch views.
-    Fetch the persistent resource for every launch to select the current slot.
-    Its storage is independent of other operators' growable worker scratch.
-    """
+    """Worker-owned scratch for the Verify probes and projections, shared by
+    every layer on the model stream; the resource is fetched per launch so
+    each ubatch and lane gets its own slot."""
 
     def __init__(self, capacity: int, heads: int, window: int, device: torch.device):
         self.capacity, self.heads, self.window = capacity, heads, window
@@ -168,11 +157,8 @@ class KDAParallelVerify:
         )
 
     def output(self, value: torch.Tensor) -> torch.Tensor | None:
-        """Borrow output storage until the next Verify in this execution slot.
-
-        Kimi consumes the result on the model stream before the next layer.
-        Workspace lanes and ubatches retain separate addresses for replay.
-        """
+        """Borrow output storage until the next Verify in this slot; the model
+        consumes the result on the stream before then."""
         if (
             value.ndim != 4
             or value.shape[0] != 1
@@ -419,11 +405,8 @@ def _launch_kda_recoverssm_verify(
     *,
     owner: KDAParallelVerify,
 ) -> torch.Tensor | None:
-    """Launch TileLang Verify, or return None for the Kimi caller to fall back.
-
-    Unsupported inputs and capture-time specialization misses leave the
-    checkpoint and per-layer records untouched. Scratch belongs to the worker.
-    """
+    """Launch TileLang Verify, or return None so the caller falls back with the
+    checkpoint and per-layer records untouched."""
     if owner.window != spec_query_len:
         return None
     return owner(
@@ -449,11 +432,8 @@ def _launch_kda_recoverssm_verify(
 
 
 def prepare_kda_verify(layers: Sequence[object]) -> None:
-    """Reserve scratch/output for selected KDA layers before memory profiling.
-
-    The correction tensor owns the prepared object for its lifetime. Runtime
-    only reads this private attribute; tensor values and layout are unchanged.
-    """
+    """Bind a scratch owner to each eligible layer's correction tensor before
+    memory profiling; the tensor's values and layout are unchanged."""
     if not (HAS_TILELANG and is_950() and find_spec("tilelang.ascend") is not None):
         return
     for layer in layers:
@@ -497,16 +477,10 @@ def register_kda_verify(layers: Mapping[str, Any], *, warmup: bool = True, keys=
 
 
 class KDADeferredReplay:
-    """The deferred RecoverSSM plan the fused verify folds in place: a staged
-    step routes each row's records to the slot that owns its pending count
-    and leaves its accepted tokens for the next verify. Only the fused verify
-    honors it, so a step stages it only while ``ready`` holds.
-
-    A request that leaves before its next verify takes its pending count
-    with it; nothing reads that checkpoint (a preempted request prefills
-    again, which clears the slot's accounting), as in vLLM's deferred
-    RecoverSSM.
-    """
+    """The deferred plan the fused verify folds in place: a staged step routes
+    each row's records to the slot owning its pending count and leaves its
+    accepted tokens for the next verify. Only the fused verify honors it, and a
+    request that leaves takes its pending count with it."""
 
     def __init__(self, context: KDARecoverSSMCommitContext):
         self.context = context
@@ -546,15 +520,10 @@ class KDADeferredReplay:
     ) -> None:
         """Stage the record slots and lens the next verify folds.
 
-        Args:
-            num_spec_decodes: this step's speculative rows.
-            request_indices: each spec row's request index, used as its record
-                slot when it has no pending replay; None on pure speculative
-                steps (batch rows are the slots).
-            state_indices: each spec row's checkpoint slot; a pending count
-                only replays while the same slot still owns it.
-            eager: per row (1: fold now, e.g. near a mamba block boundary;
-                0: may defer), or None.
+        ``request_indices`` is each row's record slot when it has no pending
+        replay (None: the batch row), ``state_indices`` its checkpoint slot (a
+        pending count replays only while the same slot owns it), and ``eager``
+        marks rows that must fold now (1) or may defer (0; None defers all).
         """
         if request_indices is None:
             request_indices = self.row_ids
@@ -598,10 +567,8 @@ class KDADeferredReplay:
         state_indices: torch.Tensor,
         align_mode: bool,
     ) -> None:
-        """Book the step's accepted tokens as pending and mask the deferred
-        rows' fold; the convolution must already have consumed the ungated
-        lens. A deferred→eager flip needs no special case: the next verify
-        still folds the pending lens, then its commit folds its own."""
+        """Book accepted tokens as pending and mask the deferred rows' fold;
+        the convolution must already have consumed the ungated lens."""
         context = self.context
         # Eager rows keep the commit path: the fused replay writes no boundary snapshot.
         deferred = self.eager[:batch] == 0
@@ -630,10 +597,8 @@ def launch_tilelang_commit(
     state_indices: torch.Tensor,
     record_rows: torch.Tensor | None,
 ) -> bool:
-    """Fold this step's accepted tokens with one TileLang commit launch for
-    every layer. Returns False when the layout is unsupported so the caller
-    keeps the Triton commit.
-    ``record_rows`` selects each row's record slot; None uses the row itself."""
+    """Fold this step's accepted tokens for every layer in one launch; False
+    keeps the Triton commit. ``record_rows`` selects each row's record slot."""
     if batch == 0 or context.spec_query_len > MAX_VERIFY_WINDOW or len(context.checkpoints) == 0:
         return False
     if not prepare_tilelang_commit(context):
@@ -765,13 +730,8 @@ def kda_recoverssm_verify(
     decay_cache: torch.Tensor,
     normalized_key_cache: torch.Tensor,
 ) -> torch.Tensor:
-    """Verify with the prepared worker backend or the Triton fallback.
-
-    The correction tensor carries the kernel binding; a view without it uses
-    the fallback, and a default output is borrowed from the workspace slot.
-    A staged replay never takes the fallback: only this kernel folds the
-    pending rows and routes the step's records.
-    """
+    """Verify with the bound TileLang kernel or the Triton fallback. A staged
+    replay never falls back: only the fused kernel folds the pending rows."""
     arguments = (
         q,
         k,
@@ -840,10 +800,8 @@ def _make_record_pack_source(window_size: int) -> str:
 
 
 def _make_preprocess_source(window_size: int, use_lower_bound: bool) -> str:
-    """Zero-V2S fused Q/K L2-norm + dt_bias + Gate + step decay d_t + cumprod expG + P_ub.
-    Stores ALL d_0..d_{T-1} = exp(gate[0..T-1]) into G_ub[0..T-1] (ready for both Gram
-    and optional PR #1 `decay_cache`), and normalized_k into k_hat (ready for `normalized_key_cache`).
-    """
+    """Fused Q/K L2-norm, dt_bias, gate, per-step decay d_t and cumprod expG.
+    Every d_t lands in G_ub for the Gram tables and the decay cache."""
     # Normalize all tokens before Cube consumes their decayed Q/K probes.
     lines = [
         "{",
@@ -903,9 +861,8 @@ def _make_preprocess_source(window_size: int, use_lower_bound: bool) -> str:
         lines.append("    vcadd(vrk, vt0, pg32, MODE_ZEROING);")
         if t == 0:
             lines.append("    vector_bool zero_q, zero_k;")
-        # The fp32 sum of squares can round below zero or land on a tiny
-        # positive value; vsqrt/vdiv would then emit NaN or Inf into G_ub and
-        # every downstream Gram and solve. Clamp before the zero test.
+        # Clamp the fp32 sum of squares before vsqrt/vdiv: rounding can make it
+        # negative or tiny, which would feed NaN/Inf into every downstream table.
         lines.append("    vmaxs(vrq, vrq, 0.0f, pg32, MODE_ZEROING);")
         lines.append("    vmaxs(vrk, vrk, 0.0f, pg32, MODE_ZEROING);")
         lines.append("    vcmps_eq(zero_q, vrq, 0.0f, pg1);")
@@ -1037,12 +994,9 @@ def _make_gram_source(window_size: int) -> str:
 
 
 def _make_correction_solve_source(window_size: int) -> str:
-    """Lower-triangular correction solve and verify output for one task.
-
+    """Lower-triangular correction solve and verify output for one task:
     vc[t] = beta[t] * (v[t] - Y_k[t] + sum_{s<t} akk[t][s] * vc[s]) and
-    o[t] = Y_q[t] + sum_{s<t} aqk[t][s] * vc[s] + diag[t] * vc[t], with the two
-    HEAD_DIM halves of each Gram table summed on the scalar side first.
-    """
+    o[t] = Y_q[t] + sum_{s<t} aqk[t][s] * vc[s] + diag[t] * vc[t]."""
     n_pairs = window_size * (window_size - 1) // 2
     pair_stride, diag_stride = _gram_strides(window_size)
     lines = [
@@ -1091,36 +1045,12 @@ def _make_correction_solve_source(window_size: int) -> str:
 
 
 def _make_fold_source(window_size: int) -> str:
-    """Vector fold of one FOLD_ROWS-row state window with the decays pushed through.
+    """Vector fold of one FOLD_ROWS-row state window with the decays pushed
+    through (see _make_push_source): S <- S * D + sum_p c[p] outer n[p].
 
-    S <- S * D + sum_p c[p] outer n[p], where the caller already folded the
-    per-position decays into D = prod d and n[p] = key[p] * prod_{q>p} d[q]
-    (see _make_push_source). Rows are independent and k is contiguous, so each
-    row folds as two 64-lane fp32 vectors; D and n stay fp32 in UB.
-
-    The per-row coefficient c[p][row] has to reach all 64 lanes. Reading it
-    with a Scalar UB load serialized the whole fold on the UB->Scalar latency
-    (one load per row and position, 256 per window: the fold ran 3x slower
-    than the Triton commit it replaces). The broadcast therefore stays on the
-    V pipe: vdup builds the row's index vector once, vselr splats the
-    coefficient out of the preloaded correction vector, and vmula applies it
-    to both halves of the key row.
-
-    The register file only holds 24 vector slots and this body keeps
-    3 * window + 6 vectors live, so a window of seven or more spills. That
-    is still the cheaper body: on Ascend 950 (probe_kda_fold_cost.py) the
-    one-pass fold costs 0.68 us per task at window eight against 1.32 us for
-    a two-pass split over the column halves that keeps every vector in
-    registers, because the split reads and writes every state row twice and
-    feeds only one vmula per vselr gather.
-
-    The row loop stays rolled. Unrolling it gave every (row, position)
-    pair its own gather temporary, because the gather's reinterpret
-    forces the destination to memory; the fold then spilled 169 vector
-    slots at window six. Rolled, the per-row body reuses one set of
-    temporaries and the position loop stays unrolled with its key and
-    coefficient loads hoisted out of the row loop.
-    """
+    Coefficients reach all 64 lanes through vdup/vselr on the V pipe; a Scalar
+    UB load per row serialized the fold. The row loop stays rolled and shares
+    one set of temporaries, because unrolling spilled the VF stack."""
     lines = [
         "{",
         "  __ubuf__ float* sp = (__ubuf__ float*)state_fold.data();",
@@ -1135,9 +1065,7 @@ def _make_fold_source(window_size: int) -> str:
     for pos in range(window_size):
         key_base = f"np + {pos * HEAD_DIM}" if pos else "np"
         corr_base = f"cp + {pos * HEAD_DIM} + row_base" if pos else "cp + row_base"
-        # Dead positions read the zero buffer for both operands, so the row
-        # loop below stays straight-line: a branch inside it drains the V pipe
-        # at every join.
+        # Dead positions read the zero buffer so the row loop stays branch-free.
         lines.extend(
             [
                 f"  __ubuf__ float* kb{pos} = (fold_len > {pos}) ? ({key_base}) : zp;",
@@ -1178,9 +1106,8 @@ def _make_fold_source(window_size: int) -> str:
         ]
     )
     for pos in range(window_size):
-        # vselr has no f32 variant, so the gather reads the correction row
-        # through its uint32 view and both FMAs read the gather result through
-        # its f32 view: register reinterprets, not data movements.
+        # vselr has no f32 variant: gather through the uint32 view, then read
+        # the result through its f32 view (register reinterprets, no moves).
         lines.extend(
             [
                 "      {",
@@ -1207,20 +1134,11 @@ def _make_fold_source(window_size: int) -> str:
 
 
 def _make_push_source(window_size: int) -> str:
-    """Push the pending fold's decays through the probe GEMM.
-
-    The folded state is S * D + sum_p c[p] outer n[p] with D = prod_q d[q] and
-    n[p] = key[p] * prod_{q>p} d[q], so for every probe row P[i]:
-
-        P[i] . S_folded = (P[i] * D) . S + sum_p (P[i] . n[p]) c[p]
-
-    The Cube therefore GEMMs the unfolded checkpoint with the scaled probes
-    and never waits for the fold; the Vector adds the rank-len correction to
-    Y when it arrives (kda_apply_correction). This function computes D and
-    n in place, stores t1[p][i] = P[i] . n[p], and scales P by D.
-    """
-    # Only the 2 * window_size live probe rows take part; the GEMM pads the
-    # tile out to its 16-row multiple with zeros that must stay zero.
+    """Push the pending fold through the probe GEMM so the Cube never waits
+    for it: with D = prod d and n[p] = key[p] * prod_{q>p} d[q],
+    P[i] . S_folded = (P[i] * D) . S + sum_p (P[i] . n[p]) c[p]. Computes D and
+    n in place, stores t1[p][i] = P[i] . n[p] and scales P by D."""
+    # Only the live probe rows take part; the GEMM's zero padding must stay zero.
     probe_rows = 2 * window_size
     # Rows are padded to 32 bytes so the apply's per-row vector load of the
     # transposed table stays aligned for every window size.
@@ -1269,11 +1187,8 @@ def _make_push_source(window_size: int) -> str:
             "  uint32_t one = 1;",
             "  auto pg1 = pto::CreatePredicate<float>(one);",
             "  pto::RegTensor<float> vn0, vn1, vp0, vp1, vt0, vt1, vs0;",
-            # Dead positions get an explicit zero column. The apply gathers
-            # a whole t1 row and multiplies every position by its (zeroed)
-            # correction, which relies on 0 * t1 == 0; a never-written slot
-            # holds whatever the UB last carried, and a NaN there poisons the
-            # whole Y row even though the position is dead.
+            # Dead positions get an explicit zero column: apply multiplies
+            # every t1 slot by its (zeroed) correction, and 0 * stale NaN is not 0.
             "  pto::RegTensor<float> vz;",
             "  vdup(vz, 0.0f, pg32, MODE_ZEROING);",
         ]
@@ -1285,10 +1200,8 @@ def _make_push_source(window_size: int) -> str:
             f"    vlds(vp1, Pp, {r * HEAD_DIM} + 64, NORM);",
             "    vmul(vt0, vp0, vn0, pg32, MODE_ZEROING);",
             "    vmul(vt1, vp1, vn1, pg32, MODE_ZEROING);",
-            # The dot product sums every column, so the two half products
-            # can be added lane-wise before a single reduction. That keeps
-            # the half-and-half add on the V pipe instead of a Scalar loop
-            # over the scratch buffer, which serialized on UB->Scalar latency.
+            # Add the two half products lane-wise before one reduction; a
+            # Scalar loop over the scratch serialized on UB->Scalar latency.
             "    vadd(vt0, vt0, vt1, pg32, MODE_ZEROING);",
             "    vcadd(vs0, vt0, pg32, MODE_ZEROING);",
             f"    vsts(vs0, tp, {r * t1_row} + {pos}, ONEPT_B32, pg1);",
@@ -1331,21 +1244,12 @@ def _make_push_source(window_size: int) -> str:
 
 
 def _make_apply_source(window_size: int) -> str:
-    """Add the pushed-through correction to one task's probe GEMM output.
+    """Add the pushed-through correction to one task's GEMM output:
+    Y[i] += sum_p t1[p][i] * c[p] over the live probe rows.
 
-    Y[i] += sum_p t1[p][i] * c[p] over the 2 * window live probe rows.
-
-    t1 is stored transposed, as (2 * window) rows of window multipliers, so
-    the per-row scalars stay on the V pipe: one load covers the whole row and
-    vselr splats out the multiplier a position needs, the same broadcast the
-    fold uses for its coefficients. Dead positions read the zero buffer,
-    which keeps the row loop free of branches.
-
-    The loops stay rolled and share one vector scope with a single set of
-    temporaries: unrolling them gave every (row, position) pair its own
-    named vector, which spilled 24 vector slots, exactly the VF stack limit,
-    as soon as the window reached five.
-    """
+    t1 is stored transposed so one load covers a probe row and vselr splats
+    the multiplier each position needs; dead positions read the zero buffer.
+    The loops stay rolled: unrolling spilled the VF stack from window five."""
     t1_row = (window_size + 7) // 8 * 8
     lines = [
         "{",
@@ -1448,20 +1352,17 @@ def _make_kda_verify_kernel(
     @T.macro
     def _prefetch_state(src, indices, tid, tile, heads, row_stride, null_id):
         page = indices[tid // heads]
-        # Every task's checkpoint is GEMMed as is: the pending fold is pushed
-        # through the probes (see _make_push_source), so the Cube never waits
-        # for the Vector's fold and prefetches two pairs ahead like the stock path.
+        # The Cube GEMMs the unfolded checkpoint with decay-scaled probes
+        # (see _make_push_source), so it never waits for the Vector's fold.
         if page > null_id:
             row = page * row_stride + tid % heads * HEAD_DIM
             T.copy(src[row : row + HEAD_DIM, 0:HEAD_DIM], tile)
 
     @T.macro
     def _fold_load(src, state_row, first, second, first_flag, second_flag, base):
-        # Two adjacent windows of a task are loaded together, as soon as its
-        # Cube token arrives and long before the V pipe folds them. Each
-        # buffer owns an MTE3->MTE2 flag: a load waits for the writeback that
-        # last used the buffer, and the writeback releases it. The waits ride
-        # the MTE2 pipe, so they never block the Scalar or the V pipe.
+        # Two adjacent windows load together; each buffer's MTE3->MTE2 flag
+        # makes a load wait, on the MTE2 pipe only, for the writeback that
+        # last used it.
         T.ascend_wait_flag("MTE3_MTE2", first_flag)
         T.copy(src[state_row + base : state_row + base + FOLD_ROWS, 0:HEAD_DIM], first)
         T.ascend_set_flag("MTE2_V", 6)
@@ -1496,9 +1397,8 @@ def _make_kda_verify_kernel(
 
     @T.macro
     def _fold_task(src, row, first, second, flag0, flag1, corr, meta, push_d, keys, zero, fold_len):
-        # One task folds its HEAD_DIM state rows in two rounds of two
-        # FOLD_ROWS windows. The second round's loads wait on the flags the
-        # first round's writebacks set, so they reuse the buffers it released.
+        # Two rounds of two windows; round two waits on round one's writeback
+        # flags and reuses the buffers it released.
         _fold_load(src, row, first, second, flag0, flag1, 0)
         _fold_run(src, row, first, flag0, 0, corr, meta, push_d, keys, zero, fold_len)
         _fold_run(src, row, second, flag1, FOLD_ROWS, corr, meta, push_d, keys, zero, fold_len)
@@ -1561,9 +1461,8 @@ def _make_kda_verify_kernel(
     rem_pairs = pairs_total % actual_aic
     even_tasks = total_tasks % 2 == 0
     scalar_pitch = (num_heads + BETA_ALIGNMENT - 1) // BETA_ALIGNMENT * BETA_ALIGNMENT
-    # A 2D MTE copy needs both row strides on a 32-byte boundary. The beta
-    # source rows are num_heads bf16, so only a 16-head multiple is aligned;
-    # other head counts read the scalars instead of relying on padding.
+    # A 2D MTE copy needs 32-byte-aligned row strides, so only a 16-head
+    # multiple copies beta as a block; other head counts read the scalars.
     BETA_BLOCK_COPY = num_heads % BETA_ALIGNMENT == 0
     qkv_heads = 3 * num_heads if packed_qkv else num_heads
     k_head_off = num_heads if packed_qkv else 0
@@ -1743,12 +1642,9 @@ def _make_kda_verify_kernel(
             if use_replay:
                 replay_rows_ub = T.alloc_shared((batch_size,), "int32")
                 replay_lens_ub = T.alloc_shared((batch_size,), "int32")
-                # A task's whole checkpoint is loaded into two FOLD_ROWS
-                # windows before the V pipe folds it; two task slots (four
-                # buffers) rotate so a load only waits on the writeback of
-                # the task two iterations back. The folded rows go straight back to GM
-                # (the Cube GEMMs the unfolded checkpoint with decay-scaled
-                # probes instead).
+                # Two task slots of two FOLD_ROWS windows rotate; folded rows
+                # go straight back to GM because the Cube GEMMs the unfolded
+                # checkpoint with decay-scaled probes.
                 state_fold_0 = T.alloc_shared((FOLD_ROWS, HEAD_DIM), "float32")
                 state_fold_1 = T.alloc_shared((FOLD_ROWS, HEAD_DIM), "float32")
                 state_fold_2 = T.alloc_shared((FOLD_ROWS, HEAD_DIM), "float32")
@@ -1764,10 +1660,8 @@ def _make_kda_verify_kernel(
                 push_D = T.alloc_shared((HEAD_DIM,), "float32")
                 push_rows = 2 * window_size
                 push_scratch = T.alloc_shared((window_size * 2 * push_rows,), "float32")
-                # apply loads t1 with one 64-lane vlds, so the table is padded
-                # to a full vector even though only 2 * window rows are live.
-                # The apply gathers one 64-lane vector per probe row, so the
-                # table needs one vector of tail padding past its last row.
+                # apply gathers one 64-lane vector per probe row, so t1 is
+                # padded to full vectors plus one tail vector.
                 t1_row = (window_size + 7) // 8 * 8
                 t1_0 = T.alloc_shared((2 * window_size * t1_row + 64,), "float32")
                 t1_1 = T.alloc_shared((2 * window_size * t1_row + 64,), "float32")
@@ -1810,9 +1704,8 @@ def _make_kda_verify_kernel(
                         null_block_id,
                     )
                 if use_replay:
-                    # The Vector's fold writes pair `pair_start` back to GM
-                    # only after this token: its MTE3 waits for the MTE2 pipe,
-                    # so the token rides that pipe and means "both tiles landed".
+                    # The fold's GM writeback waits on the MTE2 pipe, so this
+                    # token means "both tiles landed".
                     T.ascend_cross_core_set_flag(2, "PIPE_MTE2", 6)
                 if my_pairs > 1:
                     pt0_1 = 2 * (pair_start + 1)
@@ -2043,16 +1936,13 @@ def _make_kda_verify_kernel(
                 if use_replay:
                     T.copy(replay_rows_ptr[0:batch_size], replay_rows_ub[0:batch_size])
                     T.copy(replay_lens_ptr[0:batch_size], replay_lens_ub[0:batch_size])
-                    # The Scalar reads these two buffers per task. A V-side wait
-                    # does not stall the Scalar, so it could read the UB before
-                    # the MTE2 copy landed and fold with a garbage record index.
+                    # The Scalar reads these buffers per task: wait on MTE2_S
+                    # too, or it may read before the copy lands.
                     T.ascend_set_flag("MTE2_V", 7)
                     T.ascend_set_flag("MTE2_S", 7)
                     T.ascend_wait_flag("MTE2_V", 7)
                     T.ascend_wait_flag("MTE2_S", 7)
-                    # One MTE3->MTE2 flag per checkpoint stream buffer; all
-                    # are primed once so the first task's loads never wait for
-                    # a writeback that did not happen.
+                    # Prime every checkpoint stream flag so the first loads never wait.
                     T.ascend_set_flag("MTE3_MTE2", 0)
                     T.ascend_set_flag("MTE3_MTE2", 1)
                     T.ascend_set_flag("MTE3_MTE2", 2)
@@ -2066,11 +1956,10 @@ def _make_kda_verify_kernel(
                         cur_tid = 2 * (pair_start + step) + vector_id
                         cur_in_bounds = True if even_tasks else cur_tid < total_tasks
                         if use_replay:
-                            # One Cube token per pair: the Cube's GM read of
-                            # this pair's checkpoint has landed, so the fold's
-                            # writeback below can never overwrite it. Consumed
-                            # whether or not this task folds, so the counts
-                            # stay matched for null pages and tail pairs.
+                            # One Cube token per pair: its GM read of this
+                            # checkpoint has landed, so the writeback below
+                            # cannot overwrite it. Consumed even for null or
+                            # tail tasks to keep the counts matched.
                             T.ascend_cross_core_wait_flag(2, "PIPE_MTE3", 6)
                         if cur_in_bounds:
                             current_request = cur_tid // num_heads
@@ -2270,11 +2159,10 @@ def _make_kda_verify_kernel(
                             current_start = query_start_ptr[current_request]
                             current_length = query_start_ptr[current_request + 1] - current_start
                             if use_replay:
-                                # Defined in the block that consumes it: with an
-                                # odd task count cur_in_bounds is a runtime
-                                # expression, so each block gets its own TIR
-                                # frame and a variable from the sibling block
-                                # is outside its defining region.
+                                # Defined in the consuming block: with an odd
+                                # task count cur_in_bounds is a runtime
+                                # expression, so a sibling block's variable is
+                                # outside this TIR frame.
                                 fold_record = replay_rows_ub[current_request]
                                 fold_len = T.min(replay_lens_ub[current_request], window_size)
                                 has_replay = (fold_record >= 0) & (fold_len > 0) & (current_page > null_block_id)
@@ -2317,9 +2205,8 @@ def _make_kda_verify_kernel(
                                     T.ascend_set_flag("V_MTE2", 2)
                                 if use_replay:
                                     if has_replay:
-                                        # Scale the probes by the pending fold's total
-                                        # decay and record its low-rank correction term,
-                                        # so the Cube can GEMM the unfolded checkpoint.
+                                        # Scale the probes by the fold's total decay and
+                                        # record its low-rank term for the Cube.
                                         if cur_slot == 0:
                                             _push_task(
                                                 P_ub,
@@ -2487,12 +2374,9 @@ def _make_kda_verify_kernel(
                                 else:
                                     T.ascend_wait_flag("V_S", 4)
                                 if use_replay:
-                                    # The Cube GEMMed the unfolded checkpoint with
-                                    # decay-scaled probes; add the pushed-through
-                                    # rank-len term before the solve. Both t1 and
-                                    # the correction stay on the V pipe: the
-                                    # previous iteration's push wrote them and the
-                                    # V_MTE3 barrier above already drained it.
+                                    # Add the pushed-through rank-len term before
+                                    # the solve; the V_MTE3 barrier above already
+                                    # drained the previous push that wrote it.
                                     prev_len = T.min(replay_lens_ub[previous_request], window_size)
                                     if (replay_rows_ub[previous_request] >= 0) & (prev_len > 0):
                                         if prev_slot == 0:
@@ -2649,9 +2533,8 @@ def _make_kda_verify_kernel(
                                     )
                                     T.ascend_set_flag("V_S", 4)
                             if use_replay:
-                                # Recompute the task's fold parameters here:
-                                # values assigned inside an earlier `if` region
-                                # are immutable outside it.
+                                # Recompute: values assigned inside an earlier
+                                # `if` region are immutable outside it.
                                 fold_request_g = cur_tid_g // num_heads
                                 fold_head_g = cur_tid_g % num_heads
                                 fold_page_g = state_indices_ptr[fold_request_g]
@@ -2741,15 +2624,9 @@ def _make_kda_verify_kernel(
     return kda_recoverssm_verify_cube
 
 
-# ---------------------------------------------------------------------------
-# TileLang commit: fold accepted records into one layer.
-#
-# The TileLang counterpart of the Triton ``_commit_kda_state_kernel``
-# non-aligned path, launched once per layer like the verify kernel: tensors
-# are passed directly (no pointer tables), each block owns one
-# (request, head) task, and the accepted window is folded in UB before the
-# single writeback.
-# ---------------------------------------------------------------------------
+# TileLang commit, the non-aligned counterpart of the Triton commit kernel:
+# one launch for every layer, each block owns one (request, head) task and
+# folds the accepted window in UB before the single writeback.
 
 COMMIT_PLAN_ROWS = 3  # Accepted lens, final pages and record rows.
 COMMIT_THREADS = 128
@@ -2807,17 +2684,11 @@ def _commit_layer(state_ub, correction_ub, key_ub, decay_ub, S, C, K, D,
 
 
 def _make_commit_jit(layers: int) -> Any:
-    """Build the commit kernel for ``layers`` layers.
-
-    Every block runs the per-layer wave loops back to back, so one launch
-    folds the whole model where the Triton commit spends one launch per
-    layer. TileLang has no pointer table, so the per-layer tensors are
-    separate parameters and the program is generated: its arity is the layer
-    count. The source is registered with linecache because tilelang.jit reads
-    the kernel back through inspect. The z3 auto-scheduler is off: its solve
-    grows quadratically with the per-layer body copies (300s at twelve layers
-    against 12s) and the explicit flags already order every DMA.
-    """
+    """Build the commit kernel: every block runs the per-layer wave loops back
+    to back, so one launch folds the whole model. The per-layer tensors are
+    separate parameters (TileLang has no pointer tables), hence a generated
+    program registered with linecache for inspect. The z3 auto-scheduler is
+    off: its solve grows quadratically with the per-layer body copies."""
     import tilelang
     import tilelang.ascend.language as T
 
