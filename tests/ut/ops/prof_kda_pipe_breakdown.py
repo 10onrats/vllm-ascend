@@ -12,7 +12,9 @@ pipes overlap, so the shares can sum past 100 percent.
 Each path runs its own profile session, so rows are attributed by session;
 every profiled execution is the L-layer verify plus one commit. With both
 paths profiled, the delta row attributes the fused verify's extra time to
-pipes: MTE2 is the load pipe (records, q/k/v, the state read), MTE3 the store
+pipes. The fused verify is a Cube + Vector task, so its two sides report
+separate MTE2 (AIC: the state prefetch GM->L1; AIV: records, the fold's state
+read and the projection workspace GM->UB) and Scalar units; MTE3 is the store
 pipe (state write-back, record stores), Vector the arithmetic, Cube the
 matrix unit.
 
@@ -55,7 +57,7 @@ from vllm_ascend.ops.tilelang import HAS_TILELANG
 PIPE_ROLES = (("verify", VERIFY_MARKS), ("commit", COMMIT_MARKS))
 PIPE_MARKS = VERIFY_MARKS + COMMIT_MARKS
 # Pipes in column order; each gets a time column and a share column.
-PIPES = ("mte2", "mte3", "vector", "cube", "scalar")
+PIPES = ("aiv_mte2", "aic_mte2", "mte3", "vector", "cube", "aiv_scalar", "aic_scalar")
 _TRACED_KINDS: set = set()
 
 
@@ -161,11 +163,13 @@ def _read_pipe_rows(path: str) -> tuple[list, tuple, bool]:
     # aiv_time is the whole vector core's occupancy; aiv_vec is the compute
     # pipe this table wants, so the bare "aiv" alias stays out of the search.
     aliases = {
-        "mte2": ("mte2",),
-        "mte3": ("mte3",),
-        "vector": ("aiv_vec", "vector", "vec"),
+        "aiv_mte2": ("aiv_mte2",),
+        "aic_mte2": ("aic_mte2",),
+        "mte3": ("aiv_mte3",),
+        "vector": ("aiv_vec",),
         "cube": ("cube",),
-        "scalar": ("scalar",),
+        "aiv_scalar": ("aiv_scalar",),
+        "aic_scalar": ("aic_scalar",),
     }
     pipe_cols = {}
     for pipe, names in aliases.items():
@@ -241,7 +245,11 @@ def _read_pipe_rows(path: str) -> tuple[list, tuple, bool]:
             else:
                 pipes[pipe] = value * scales.get(pipe, 1.0)
         rows.append((role, duration, pipes))
-    found = tuple(pipe for pipe in PIPES if pipe in pipe_cols)
+    found = tuple(
+        pipe
+        for pipe in PIPES
+        if pipe in pipe_cols and any(ratios.get(pipe, 0.0) != 0.0 for _, _, ratios in rows)
+    )
     live = any(any(value != 0.0 for value in ratios.values()) for _, _, ratios in rows)
     _trace_picked(path, {pipe: records[0][col].strip() for pipe, col in pipe_cols.items()})
     return rows, found, live
