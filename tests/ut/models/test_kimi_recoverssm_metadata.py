@@ -217,3 +217,57 @@ def test_deferred_replay_stages_only_with_a_fused_verify():
     assert eager is None
     torch.testing.assert_close(requests, commit.request_indices)
     torch.testing.assert_close(states, commit.state_indices[:, 0])
+
+
+def test_boundary_crossing_step_falls_back_unless_records_are_pending(monkeypatch):
+    """A row crossing a cache block takes the stock commit; the step only
+    stages to fold what an earlier step left pending."""
+    builder = AscendKimiKDARecoverSSMMetadataBuilder.__new__(AscendKimiKDARecoverSSMMetadataBuilder)
+    builder.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=True),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    builder.layer_names = []
+    replay = SimpleNamespace(ready=True, stage=MagicMock(), pending_possible=False)
+    builder.recoverssm_context = SimpleNamespace(is_bound_to=lambda layers: True, deferred_replay=replay)
+    m = SimpleNamespace(is_prefilling=torch.zeros(2, dtype=torch.bool))
+    commit = SimpleNamespace(
+        request_indices=torch.tensor([1, 0], dtype=torch.int32),
+        state_indices=torch.tensor([[3], [4]], dtype=torch.int32),
+    )
+    metadata = SimpleNamespace(num_spec_decodes=2, recoverssm_commit=commit)
+    monkeypatch.setattr(builder, "_eager_boundary_mask", lambda *_args: torch.tensor([1, 0], dtype=torch.int32))
+
+    # Nothing was deferred: the step runs the stock verify and commit as is.
+    builder._stage_deferred_replay(m, metadata, None)
+    replay.stage.assert_not_called()
+
+    # A pending count must still fold, so every row commits in this step.
+    replay.pending_possible = True
+    builder._stage_deferred_replay(m, metadata, None)
+    assert replay.stage.call_args.args[3].tolist() == [1, 1]
+
+    # Without a crossing row the boundary mask reaches the plan unchanged.
+    monkeypatch.setattr(builder, "_eager_boundary_mask", lambda *_args: torch.zeros(2, dtype=torch.int32))
+    builder._stage_deferred_replay(m, metadata, None)
+    assert replay.stage.call_args.args[3].tolist() == [0, 0]
+
+
+def test_boundary_mask_keeps_the_step_after_a_deferred_one_clear():
+    """A row defers only while this step and the next stay clear of its
+    cache block: the next step would otherwise flush through the fused fold."""
+    builder = AscendKimiKDARecoverSSMMetadataBuilder.__new__(AscendKimiKDARecoverSSMMetadataBuilder)
+    builder.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(enable_prefix_caching=True))
+    builder.kv_cache_spec = SimpleNamespace(block_size=64)
+    builder.num_spec = 3
+    m = SimpleNamespace(
+        query_start_loc_cpu=torch.tensor([0, 4, 8, 12], dtype=torch.int32),
+        is_prefilling=torch.zeros(3, dtype=torch.bool),
+        # 20 is clear for both steps; 54 reaches the boundary next step;
+        # 58 reaches it within this step's margin.
+        seq_lens_cpu_upper_bound=torch.tensor([20, 54, 58], dtype=torch.int32),
+    )
+    metadata = SimpleNamespace(num_spec_decodes=3)
+
+    eager = builder._eager_boundary_mask(m, metadata, torch.tensor([3, 3, 3]))
+    assert eager.tolist() == [0, 1, 1]

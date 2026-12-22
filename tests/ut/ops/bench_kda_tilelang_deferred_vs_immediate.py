@@ -119,6 +119,8 @@ PLAN_BUFFERS = (
     "boundary_state_indices",
     "boundary_recovery_lens",
 )
+# The gate books the deferred counts here; staging consumes them.
+REPLAY_BUFFERS = ("pending", "owner", "owner_slot")
 PATHS = ("immediate", "production", "tilelang")
 # The serving comparison: the stock verify plus the framework's commit
 # against the fused replay. The all-Triton path is opt-in.
@@ -166,10 +168,11 @@ def align_positions(batch: int, block_size: int) -> torch.Tensor:
 
 def boundary_eager_mask(positions: torch.Tensor, spec_query_len: int, block_size: int) -> torch.Tensor:
     """Rows whose step window reaches a block boundary commit at once (the
-    fused replay writes no boundary snapshot); the metadata builder's margin."""
+    fused replay writes no boundary snapshot), or whose next step would: the
+    metadata builder's margin."""
     margin = 2 * spec_query_len
     low = positions - margin
-    high = positions + spec_query_len + margin
+    high = positions + 2 * spec_query_len + margin
     near = (low < 0) | (low.clamp(min=0) // block_size != high // block_size)
     return near.to(torch.int32)
 
@@ -183,6 +186,9 @@ class AlignPlan:
     num_computed_tokens: torch.Tensor
     block_size: int
     eager: torch.Tensor
+    # A crossing step stages every row: the fused verify folds the pending
+    # records, then the stock commit writes every row's boundary snapshot.
+    crossing: bool
 
 
 @dataclass
@@ -205,6 +211,7 @@ class Case:
     # Deferred-only steady state: the gate consumed the plan in the last
     # warmup step, so measured executions restore it from this snapshot.
     plan: tuple[torch.Tensor, ...] | None = field(default=None, repr=False)
+    replay_plan: tuple[torch.Tensor, ...] = ()
     shape: tuple = ()
     pattern: str = ""
     align: AlignPlan | None = None
@@ -261,11 +268,14 @@ class Case:
             # stages; the counts the previous commit deferred are the replay
             # lens the verify wrapper injects below.
             align = self.align
+            eager = None if align is None else align.eager
+            if align is not None and align.crossing:
+                eager = torch.ones_like(eager)
             replay.stage(
                 self.indices.shape[0],
                 None if align is None else align.request_indices,
                 self.indices,
-                None if align is None else align.eager,
+                eager,
             )
 
     def step(self, stage_sync: bool = False) -> None:
@@ -289,11 +299,17 @@ class Case:
     def snapshot_plan(self) -> None:
         context = self.context
         self.plan = tuple(getattr(context, name).clone() for name in PLAN_BUFFERS)
+        replay = getattr(context, "deferred_replay", None)
+        self.replay_plan = tuple(getattr(replay, name).clone() for name in REPLAY_BUFFERS) if replay is not None else ()
 
     def arm_replay(self) -> None:
         context = self.context
         for saved, name in zip(self.plan, PLAN_BUFFERS):
             getattr(context, name).copy_(saved)
+        replay = getattr(context, "deferred_replay", None)
+        if replay is not None:
+            for saved, name in zip(self.replay_plan, REPLAY_BUFFERS):
+                getattr(replay, name).copy_(saved)
 
     def reset_state(self) -> None:
         for layer, (initial_state, initial_conv) in zip(self.layers, self.resets):
@@ -301,22 +317,24 @@ class Case:
             layer.kv_cache[0].copy_(initial_conv)
 
     def enter_steady_state(self) -> None:
-        """Snapshot the replay plan and prove that staging it folds rows.
-
-        The measured executions restore the plan and stage it before every
-        verify; a plan the gate already consumed would silently measure the
-        verify without its fold and understate the fused path.
-        """
+        """Book one deferred step, snapshot the plan, and prove that staging
+        the snapshot folds rows: each measured execution restores it first."""
         if not (self.defer and self.label == "tilelang"):
             return
         replay = self.context.deferred_replay
+        if self.align is not None and self.align.crossing:
+            replay.stage(self.indices.shape[0], self.align.request_indices, self.indices, None)
+        else:
+            self.stage()
+        self.commit()
+        torch.npu.synchronize()
         self.snapshot_plan()
         self.arm_replay()
         self.stage()
         torch.npu.synchronize()
         staged = replay.lens[: self.indices.shape[0]]
         deferred = torch.ones_like(self.counts, dtype=torch.bool)
-        if self.align is not None:
+        if self.align is not None and not self.align.crossing:
             deferred = self.align.eager == 0
         expects_fold = bool(((self.counts > 0) & deferred).any().item())
         if expects_fold and not bool((staged > 0).any().item()):
@@ -377,12 +395,14 @@ def build_case(
     if align:
         block_table = torch.stack((torch.arange(1, batch + 1), torch.arange(batch + 1, 2 * batch + 1)), dim=1)
         positions = align_positions(batch, block_size)
+        eager = boundary_eager_mask(positions, spec_query_len, block_size)
         align_plan = AlignPlan(
             request_indices=torch.arange(batch, dtype=torch.int32, device=device),
             block_table=block_table.to(torch.int32).to(device),
             num_computed_tokens=positions.to(torch.int32).to(device),
             block_size=block_size,
-            eager=boundary_eager_mask(positions, spec_query_len, block_size).to(device),
+            eager=eager.to(device),
+            crossing=bool(eager.any()),
         )
     layers, outputs, resets = [], [], []
     for _ in range(num_layers):
@@ -910,7 +930,8 @@ def main() -> None:
                 eager = ""
                 if args.cache_mode == "align":
                     mask = boundary_eager_mask(align_positions(shape[0], args.block_size), shape[5], args.block_size)
-                    eager = f" (eager rows {int(mask.sum())}/{shape[0]})"
+                    eager_rows = shape[0] if bool(mask.any()) else 0
+                    eager = f" (eager rows {eager_rows}/{shape[0]})"
                 print(f"{label}: {measured}{eager}", flush=True)
     finally:
         torch.npu.synchronize()

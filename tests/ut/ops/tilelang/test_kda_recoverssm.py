@@ -83,3 +83,21 @@ def test_staged_replay_is_sliced_to_the_batch_and_never_falls_back(case, monkeyp
     with pytest.raises(RuntimeError, match="replay is staged"):
         verify.kda_recoverssm_verify(**values)
     fallback.assert_not_called()
+
+
+def test_deferred_replay_tracks_whether_a_slot_may_hold_pending():
+    context = SimpleNamespace(
+        commit_lens=torch.zeros(4, dtype=torch.int32),
+        checkpoints=[torch.zeros(3, 1, 128, 128)],
+        correction_caches=[],
+    )
+    replay = verify.KDADeferredReplay(context)
+    states = torch.tensor([0, 1], dtype=torch.int32)
+
+    replay.stage(2, None, states, torch.ones(2, dtype=torch.int32))
+    assert not replay.pending_possible
+    replay.stage(2, None, states, torch.tensor([1, 0], dtype=torch.int32))
+    assert replay.pending_possible
+    # Deferring every row keeps the flag on.
+    replay.stage(2, None, states, None)
+    assert replay.pending_possible

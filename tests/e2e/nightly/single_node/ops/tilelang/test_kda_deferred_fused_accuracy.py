@@ -64,6 +64,9 @@ MAX_LAYERS = 23
 CASES = 200
 WINDOW_CASES = 40
 BLOCK_SIZE = 128
+# Align steps alternate: one clear of the block boundary defers every row,
+# then one whose rows reach it commits through the stock path.
+CLEAR_POSITION = 16
 # Serving runs align mode (prefix caching); keep a share of none mode too.
 MODES = ("align", "align", "align", "none")
 # Both paths allocate a full state pool, so the budget covers the pair and
@@ -233,7 +236,6 @@ def test_random_fused_deferred_accuracy(window, index, worker_workspace):
         align=align,
         block_size=BLOCK_SIZE,
     )
-    boundary = None if fused.align is None else fused.align.eager.clone()
     committed, eager_used = [], []
     worst = dict.fromkeys(TOLERANCES, 0.0)
     try:
@@ -243,11 +245,13 @@ def test_random_fused_deferred_accuracy(window, index, worker_workspace):
             fused.counts.copy_(values)
             eager = None
             if align:
-                # Steps defer, catch up (every row eager), then defer again.
-                if step == 1:
-                    fused.align.eager.fill_(1)
-                else:
-                    fused.align.eager.copy_(boundary)
+                crossing = step % 2 == 1
+                position = BLOCK_SIZE - window if crossing else CLEAR_POSITION
+                for case in (immediate, fused):
+                    assert case.align is not None
+                    case.align.num_computed_tokens.fill_(position)
+                fused.align.crossing = crossing
+                fused.align.eager.fill_(int(fused.align.crossing))
                 eager = fused.align.eager[:batch].clone()
             eager_used.append(eager)
             immediate.step(stage_sync=True)

@@ -518,6 +518,8 @@ class KDADeferredReplay:
         self.eager = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
         self.row_ids = torch.arange(max_num_reqs, dtype=torch.int32, device=device)
         self.staged = False
+        # Host mirror of "a slot may still hold a pending count".
+        self.pending_possible = False
 
     @property
     def ready(self) -> bool:
@@ -563,6 +565,10 @@ class KDADeferredReplay:
             # Consumed by this step's verify.
             self.pending[safe_slots[owner_ok]] = 0
             self.owner_slot[states] = NO_REPLAY_SLOT
+            if eager is None or not eager.is_cpu:
+                self.pending_possible = True
+            else:
+                self.pending_possible = bool((eager[:num_spec_decodes] == 0).any())
         self.eager.zero_()
         if eager is not None:
             self.eager[:num_spec_decodes].copy_(eager, non_blocking=True)

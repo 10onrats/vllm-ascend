@@ -112,6 +112,13 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
         if not replay.ready:
             return
         eager = self._eager_boundary_mask(m, metadata, num_decode_draft_tokens_cpu)
+        if eager is not None and bool(eager.any()):
+            # A boundary-crossing row sends the whole step down the stock path.
+            # Records an earlier step deferred still need the fused fold, which
+            # the stock commit then follows with every row's full commit.
+            if not replay.pending_possible:
+                return
+            eager = torch.ones_like(eager)
         replay.stage(
             metadata.num_spec_decodes,
             commit.request_indices,
@@ -147,6 +154,10 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
             low = end - query_lens[spec_rows].to(torch.int64) - margin
             high = end + margin
             near = (low < 0) | (low.clamp(min=0) // block != high // block)
+            # The step after a deferred one must stay clear too: it would
+            # otherwise flush the deferred records through the fused verify,
+            # which costs more than the commit it saves.
+            near |= high // block != (high + self.num_spec + 1) // block
         return near.to(torch.int32)
 
     def _normalize_graph_padding(self, m, num_actual_reqs, num_decode_draft_tokens_cpu):
