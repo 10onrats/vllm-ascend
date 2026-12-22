@@ -841,6 +841,13 @@ def parse_args() -> argparse.Namespace:
         help="mamba block size for --cache-mode align (serving's --block-size)",
     )
     parser.add_argument(
+        "--step",
+        choices=["spread", "clear", "cross"],
+        default="spread",
+        help="which align-mode step the table's columns measure: the spread layout"
+        " (default), the defer step with every row clear of a boundary, or the flush step",
+    )
+    parser.add_argument(
         "--no-sync-steps",
         action="store_true",
         help="skip the per-step synchronize during settle (it is on by default so a fault names its stage)",
@@ -1006,6 +1013,11 @@ def main() -> None:
                         flush=True,
                     )
                 stats = measure_case(args, shape, pattern)
+                if args.step != "spread":
+                    # The table's own columns; the serving estimate keeps both steps.
+                    for name in wanted:
+                        if f"{name}:{args.step}" in stats:
+                            stats[name] = stats[f"{name}:{args.step}"]
                 reduction = (stats[base][2] - stats[ours][2]) / stats[base][2] * 100
                 estimate = (
                     serving_estimate(stats, shape, pattern)
@@ -1020,8 +1032,18 @@ def main() -> None:
                 )
                 eager = ""
                 if args.cache_mode == "align":
-                    mask = boundary_eager_mask(align_positions(shape[0], args.block_size), shape[5], args.block_size)
-                    eager_rows = shape[0] if bool(mask.any()) else 0
+                    positions = (
+                        clear_positions(shape[0], args.block_size, shape[5])
+                        if args.step == "clear"
+                        else align_positions(shape[0], args.block_size)
+                        if args.step == "spread"
+                        else None
+                    )
+                    if positions is None:
+                        eager_rows = near_rows(shape[0], shape[5])
+                    else:
+                        mask = boundary_eager_mask(positions, shape[5], args.block_size)
+                        eager_rows = shape[0] if bool(mask.any()) else 0
                     eager = f" (eager rows {eager_rows}/{shape[0]})"
                     if estimate is not None:
                         eager += (
