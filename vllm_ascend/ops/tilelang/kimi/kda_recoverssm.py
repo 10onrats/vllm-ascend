@@ -1074,12 +1074,7 @@ def _make_correction_solve_source(window_size: int) -> str:
 
 
 def _make_fold_source(window_size: int) -> str:
-    """Vector fold of one FOLD_ROWS-row state window with the decays pushed
-    through (see _make_push_source): S <- S * D + sum_p c[p] outer n[p].
-
-    Coefficients reach all 64 lanes through vdup/vselr on the V pipe; a Scalar
-    UB load per row serialized the fold. The row loop stays rolled and shares
-    one set of temporaries, because unrolling spilled the VF stack."""
+    """Fold one FOLD_ROWS-row state window: S <- S * D + sum_p c[p] outer n[p]."""
     lines = [
         "{",
         "  __ubuf__ float* sp = (__ubuf__ float*)state_fold.data();",
@@ -1163,10 +1158,8 @@ def _make_fold_source(window_size: int) -> str:
 
 
 def _make_push_source(window_size: int) -> str:
-    """Push the pending fold through the probe GEMM so the Cube never waits
-    for it: with D = prod d and n[p] = key[p] * prod_{q>p} d[q],
-    P[i] . S_folded = (P[i] * D) . S + sum_p (P[i] . n[p]) c[p]. Computes D and
-    n in place, stores t1[p][i] = P[i] . n[p] and scales P by D."""
+    """Push the fold through the probe GEMM: P[i].S_folded = (P[i]*D).S +
+    sum_p (P[i].n[p]) c[p], storing t1 and scaling P by D in place."""
     # Only the live probe rows take part; the GEMM's zero padding must stay zero.
     probe_rows = 2 * window_size
     # Rows are padded to 32 bytes so the apply's per-row vector load of the
@@ -1288,13 +1281,7 @@ def _make_push_source(window_size: int) -> str:
 
 
 def _make_apply_source(window_size: int) -> str:
-    """Add the pushed-through correction to one task's GEMM output:
-    Y[i] += sum_p t1[p][i] * c[p] over the live probe rows.
-
-    t1 is stored transposed so one load covers a probe row and vselr splats
-    the multiplier each position needs. Correction and index vectors are
-    hoisted once per column half and two probe rows accumulate at once, so
-    the gather chains overlap."""
+    """Add the pushed correction to one task's GEMM output: Y[i] += sum_p t1[p][i]*c[p]."""
     t1_row = (window_size + 7) // 8 * 8
     lines = [
         "{",
@@ -1500,7 +1487,6 @@ def _make_kda_verify_kernel(
         decay_f32,
         key_f32,
         push_d,
-        scratch,
         t1,
         meta,
         fold_len,
@@ -1524,7 +1510,6 @@ def _make_kda_verify_kernel(
                 T.access_ptr(decay_f32, "rw"),
                 T.access_ptr(key_f32, "rw"),
                 T.access_ptr(push_d, "rw"),
-                T.access_ptr(scratch, "rw"),
                 T.access_ptr(t1, "rw"),
                 T.access_ptr(meta, "rw"),
             )
@@ -1621,7 +1606,6 @@ def _make_kda_verify_kernel(
             ("decay_fold", "float"),
             ("key_fold", "float"),
             ("push_D", "float"),
-            ("push_scratch", "float"),
             ("t1", "float"),
             ("push_meta", "int32_t"),
         ],
@@ -1737,8 +1721,6 @@ def _make_kda_verify_kernel(
                 decay_fold_f32 = T.alloc_shared((window_size, HEAD_DIM), "float32")
                 key_fold_f32 = T.alloc_shared((window_size, HEAD_DIM), "float32")
                 push_D = T.alloc_shared((HEAD_DIM,), "float32")
-                push_rows = 2 * window_size
-                push_scratch = T.alloc_shared((window_size * 2 * push_rows,), "float32")
                 # apply gathers one 64-lane vector per probe row, so t1 is
                 # padded to full vectors plus one tail vector.
                 t1_row = (window_size + 7) // 8 * 8
@@ -2303,7 +2285,6 @@ def _make_kda_verify_kernel(
                                                 decay_fold_f32,
                                                 key_fold_f32,
                                                 push_D,
-                                                push_scratch,
                                                 t1_0,
                                                 push_meta_0,
                                                 fold_len,
@@ -2322,7 +2303,6 @@ def _make_kda_verify_kernel(
                                                 decay_fold_f32,
                                                 key_fold_f32,
                                                 push_D,
-                                                push_scratch,
                                                 t1_1,
                                                 push_meta_1,
                                                 fold_len,
