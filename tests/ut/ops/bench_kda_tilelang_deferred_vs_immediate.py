@@ -24,6 +24,11 @@ the layers, and the total is the median of each execution's sum.
 The commit plan and conv compaction are no-op'd while measuring; the
 deferred path restores its warmup replay plan from a snapshot, so both
 sides replay/commit the same counts every execution.
+
+In ``--cache-mode align`` the table adds the serving estimate: the step
+time the boundary policy settles on. It weighs the measured defer step
+(every row clear of a block boundary), flush step (a boundary row with
+records pending) and stock step by each one's steady-state share.
 """
 
 import argparse
@@ -125,6 +130,10 @@ PATHS = ("immediate", "production", "tilelang")
 # The serving comparison: the stock verify plus the framework's commit
 # against the fused replay. The all-Triton path is opt-in.
 DEFAULT_PATHS = ("production", "tilelang")
+# The stock commit writes a boundary snapshot per row near a block edge, so
+# the serving estimate lays its steps out at serving's block size whatever
+# --block-size the step isolation asked for.
+SERVING_BLOCK_SIZE = 128
 
 
 def _profiler_options() -> dict:
@@ -164,6 +173,25 @@ def align_positions(batch: int, block_size: int) -> torch.Tensor:
     """Each row's computed tokens within its mamba block, spread over the
     block so the eager share matches a steady-state serving step."""
     return (2 * torch.arange(batch) + 1) * block_size // (2 * batch)
+
+
+def clear_positions(batch: int, block_size: int, spec_query_len: int) -> torch.Tensor:
+    """Row positions inside the block's boundary-free interior: every row
+    defers, which is the step the fused path is built for."""
+    low, high = 2 * spec_query_len + 1, block_size - 4 * spec_query_len - 1
+    return low + (high - low) * (2 * torch.arange(batch) + 1) // (2 * batch)
+
+
+def near_rows(batch: int, spec_query_len: int) -> int:
+    """Rows a crossing step has near a boundary in steady state."""
+    return min(batch, max(1, round(batch * 6 * spec_query_len / SERVING_BLOCK_SIZE)))
+
+
+def defer_probability(batch: int, spec_query_len: int) -> float:
+    """Steady-state share of steps with every row clear of a boundary: a
+    row's offset in its block is uniform and the mask spans six windows
+    around each boundary."""
+    return (1 - min(6 * spec_query_len, SERVING_BLOCK_SIZE) / SERVING_BLOCK_SIZE) ** batch
 
 
 def boundary_eager_mask(positions: torch.Tensor, spec_query_len: int, block_size: int) -> torch.Tensor:
@@ -215,6 +243,13 @@ class Case:
     shape: tuple = ()
     pattern: str = ""
     align: AlignPlan | None = None
+    # "spread" is the layout the table's own columns measure; "clear" and
+    # "cross" isolate the defer and the flush step for the serving estimate.
+    variant: str = "spread"
+
+    @property
+    def key(self) -> str:
+        return self.label if self.variant == "spread" else f"{self.label}:{self.variant}"
 
     def launch_verify_layer(self, layer) -> None:
         records = layer.recoverssm_records
@@ -367,6 +402,7 @@ def build_case(
     warm_replay_only: bool = False,
     align: bool = False,
     block_size: int = 128,
+    variant: str = "spread",
 ) -> Case:
     batch, shape_layers, heads, key_dim, value_dim, spec_query_len = shape
     num_layers = num_layers or shape_layers
@@ -395,6 +431,12 @@ def build_case(
     if align:
         block_table = torch.stack((torch.arange(1, batch + 1), torch.arange(batch + 1, 2 * batch + 1)), dim=1)
         positions = align_positions(batch, block_size)
+        if variant == "clear":
+            positions = clear_positions(batch, block_size, spec_query_len)
+        elif variant == "cross":
+            positions = clear_positions(batch, block_size, spec_query_len)
+            near = near_rows(batch, spec_query_len)
+            positions[:near] = block_size - 1 - torch.arange(near)
         eager = boundary_eager_mask(positions, spec_query_len, block_size)
         align_plan = AlignPlan(
             request_indices=torch.arange(batch, dtype=torch.int32, device=device),
@@ -499,6 +541,7 @@ def build_case(
         shape=shape,
         pattern=pattern,
         align=align_plan,
+        variant=variant,
     )
 
 
@@ -637,9 +680,42 @@ def _medians(records: list) -> tuple:
     )
 
 
+def serving_estimate(stats: dict, shape: tuple, pattern: str) -> tuple | None:
+    """(P(defer), serving, no-defer) step times under the boundary policy,
+    or None when the run measured no fused path."""
+    batch, _, _, _, _, spec_query_len = shape
+    defer, flush = stats.get("tilelang:clear"), stats.get("tilelang:cross")
+    stock_clear, stock_cross = stats.get("production:clear"), stats.get("production:cross")
+    if defer is None or flush is None or stock_clear is None or stock_cross is None:
+        return None
+    clear = defer_probability(batch, spec_query_len)
+    # Records an earlier step deferred reach a crossing step only when that
+    # step accepted something.
+    pending = clear if any(count > 0 for count in acceptance_counts(pattern, batch, spec_query_len)) else 0.0
+    serving = clear * defer[2] + (1 - clear) * (pending * flush[2] + (1 - pending) * stock_cross[2])
+    no_defer = clear * stock_clear[2] + (1 - clear) * stock_cross[2]
+    return clear, serving, no_defer
+
+
 @torch.inference_mode()
 def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
     wanted = args.only.split(",") if args.only else list(DEFAULT_PATHS)
+    variants = [(label, "spread") for label in wanted]
+    spread_variant = None
+    if args.cache_mode == "align":
+        batch, _, _, _, _, spec_query_len = shape
+        spread = boundary_eager_mask(align_positions(batch, args.block_size), spec_query_len, args.block_size)
+        spread_variant = "cross" if bool(spread.any()) else "clear"
+        if not args.no_defer and "tilelang" in wanted:
+            # The spread layout is one step type; the serving estimate needs
+            # the other one for the fused path and both for the stock path.
+            other = "clear" if spread_variant == "cross" else "cross"
+            variants.append(("tilelang", other))
+            variants += [
+                ("production", variant)
+                for variant in ("clear", "cross")
+                if not ("production" in wanted and variant == spread_variant)
+            ]
     cases = tuple(
         build_case(
             shape,
@@ -651,8 +727,9 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
             warm_replay_only=not args.no_defer,
             align=args.cache_mode == "align",
             block_size=args.block_size,
+            variant=variant,
         )
-        for label in wanted
+        for label, variant in variants
     )
     for case in cases:
         # Sustained real steps settle the frequency governor and put the
@@ -697,13 +774,11 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
     # ABBA: each path runs once first and once second per pair, so ordering
     # cannot bias the medians. The kernels land in the trace in exactly
     # this order, which is how rows are attributed to a path.
+    keys = [case.key for case in cases]
     sequence = []
     for _ in range(args.pairs):
-        if len(wanted) == 2:
-            sequence += [wanted[0], wanted[1], wanted[1], wanted[0]]
-        else:
-            sequence += wanted * 4
-    by_label = {case.label: case for case in cases}
+        sequence += keys + keys[::-1]
+    by_key = {case.key: case for case in cases}
     known = _trace_csvs(TRACE_ROOT)
     with (
         profile(
@@ -713,18 +788,22 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
         ),
         skipped_kernels(recoverssm_module, PLAN_KERNELS),
     ):
-        for label in sequence:
-            by_label[label].queue_execution()
+        for key in sequence:
+            by_key[key].queue_execution()
         torch.npu.synchronize()
     rows = _new_kernel_rows(TRACE_ROOT, known)
     records = _assign_rows(rows, sequence)
+    result = {key: _medians(entries) for key, entries in records.items()}
+    if spread_variant is not None:
+        for label in wanted:
+            result.setdefault(f"{label}:{spread_variant}", result[label])
     # Context creation registers them; drop the references so a scan's
     # cases free their caches instead of leaking through the registry.
     recoverssm_module._commit_contexts.clear()
     del cases
     gc.collect()
     torch.npu.empty_cache()
-    return {label: _medians(entries) for label, entries in records.items()}
+    return result
 
 
 def parse_args() -> argparse.Namespace:
@@ -832,11 +911,12 @@ def measure_sweep(args: argparse.Namespace, shapes: tuple) -> None:
     )
     print(
         f"| {'B / L / H / Q':>15} | {'production':>12} | {'defer fused':>12} | {'fused vs production':>19} |",
+        f" {'P(defer)':>8} | {'serving':>12} | {'serving gain':>12} |",
         flush=True,
     )
-    print("|---|---:|---:|---:|", flush=True)
+    print("|---|---:|---:|---:|---:|---:|---:|", flush=True)
     for shape in shapes:
-        totals, fused_split = {}, None
+        totals, fused_split, estimate = {}, None, None
         for name, only, commit in configs:
             run = argparse.Namespace(**vars(args))
             run.only, run.commit = only, commit
@@ -850,10 +930,16 @@ def measure_sweep(args: argparse.Namespace, shapes: tuple) -> None:
                 totals[name] = total
                 if name == "defer fused":
                     fused_split = (verify_us, commit_us)
+                    estimate = serving_estimate(stats, shape, "full")
         cells = [f"| {shape_label(shape):>15}"]
         cells += ["| n/a" if totals.get(name) is None else f"| {totals[name]:10.2f} µs" for name, _, _ in configs]
         base, fused = totals.get("production"), totals.get("defer fused")
         cells.append("| n/a" if not base or fused is None else f"| {(base - fused) / base * 100:14.2f}%")
+        if estimate is None:
+            cells.append("| n/a | n/a | n/a")
+        else:
+            gain = (estimate[2] - estimate[1]) / estimate[2] * 100
+            cells.append(f"| {estimate[0]:8.3f} | {estimate[1]:10.2f} µs | {gain:11.2f}%")
         print(" ".join(cells) + " |", flush=True)
         if fused_split is not None:
             print(f"{'':>15}  fused verify {fused_split[0]:.2f} µs, commit {fused_split[1]:.2f} µs", flush=True)
@@ -921,7 +1007,12 @@ def main() -> None:
                     )
                 stats = measure_case(args, shape, pattern)
                 reduction = (stats[base][2] - stats[ours][2]) / stats[base][2] * 100
-                rows.append((shape_label(shape), pattern, stats, reduction))
+                estimate = (
+                    serving_estimate(stats, shape, pattern)
+                    if args.cache_mode == "align" and not args.no_defer
+                    else None
+                )
+                rows.append((shape_label(shape), pattern, stats, reduction, estimate))
                 measured = " | ".join(
                     f"{name} verify {stats[name][0]:.2f} µs commit {stats[name][1]:.2f} µs"
                     f" total {stats[name][2]:.2f} µs"
@@ -932,6 +1023,11 @@ def main() -> None:
                     mask = boundary_eager_mask(align_positions(shape[0], args.block_size), shape[5], args.block_size)
                     eager_rows = shape[0] if bool(mask.any()) else 0
                     eager = f" (eager rows {eager_rows}/{shape[0]})"
+                    if estimate is not None:
+                        eager += (
+                            f" | P(defer) {estimate[0]:.3f}, serving {estimate[1]:.2f} µs,"
+                            f" no-defer {estimate[2]:.2f} µs"
+                        )
                 print(f"{label}: {measured}{eager}", flush=True)
     finally:
         torch.npu.synchronize()
@@ -939,15 +1035,21 @@ def main() -> None:
         faulthandler.cancel_dump_traceback_later()
     wanted = args.only.split(",") if args.only else list(DEFAULT_PATHS)
     metrics = ("verify / layer", "commit", "total")
+    serving = [row for row in rows if row[4] is not None]
     print(
         "| B / L / H / Q | Acceptance |"
         + "".join(f" {name} {metric} |" for metric in metrics for name in wanted)
         + " Total reduction |"
+        + (" P(defer) | serving total | serving gain |" if serving else "")
     )
-    print("|---|---|" + "---:|" * (3 * len(wanted) + 1))
-    for label, pattern, stats, reduction in rows:
+    print("|---|---|" + "---:|" * (3 * len(wanted) + 1 + (3 if serving else 0)))
+    for label, pattern, stats, reduction, estimate in rows:
         cells = "".join(f" {stats[name][index]:.2f} |" for index in range(3) for name in wanted)
-        print(f"| {label} | {pattern} |{cells} {reduction:.2f}% |")
+        cells += f" {reduction:.2f}% |"
+        if estimate is not None:
+            gain = (estimate[2] - estimate[1]) / estimate[2] * 100
+            cells += f" {estimate[0]:.3f} | {estimate[1]:.2f} | {gain:.2f}% |"
+        print(f"| {label} | {pattern} |{cells}")
 
 
 if __name__ == "__main__":
