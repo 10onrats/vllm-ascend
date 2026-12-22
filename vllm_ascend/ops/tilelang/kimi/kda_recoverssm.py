@@ -38,6 +38,8 @@ FOLD_ROWS = HEAD_DIM // 4
 FOLD_SHORT_WINDOWS = (2, 4)
 # Probe rows per P reload in the push; it bounds the live vector registers.
 PUSH_ROWS = 3
+# Largest whole-batch beta table (bf16 staging and fp32 sigmoid) kept in UB.
+BETA_TABLE_BYTES = 32 * 1024
 
 VERIFY_SLOTS = 2
 VERIFY_SUBCORES = 2
@@ -1421,15 +1423,11 @@ def _make_kda_verify_kernel(
             T.copy(src[row : row + HEAD_DIM, 0:HEAD_DIM], tile)
 
     @T.macro
-    def _fold_load(src, state_row, first, second, first_flag, second_flag, base):
-        # Two adjacent windows load together; each buffer's MTE3->MTE2 flag
-        # makes a load wait, on the MTE2 pipe only, for the writeback that
-        # last used it.
-        T.ascend_wait_flag("MTE3_MTE2", first_flag)
-        T.copy(src[state_row + base : state_row + base + FOLD_ROWS, 0:HEAD_DIM], first)
-        T.ascend_set_flag("MTE2_V", 6)
-        T.ascend_wait_flag("MTE3_MTE2", second_flag)
-        T.copy(src[state_row + base + FOLD_ROWS : state_row + base + 2 * FOLD_ROWS, 0:HEAD_DIM], second)
+    def _fold_load(src, state_row, buf, buf_flag, base):
+        # The buffer's MTE3->MTE2 flag makes a load wait, on the MTE2 pipe
+        # only, for the writeback that last used it.
+        T.ascend_wait_flag("MTE3_MTE2", buf_flag)
+        T.copy(src[state_row + base : state_row + base + FOLD_ROWS, 0:HEAD_DIM], buf)
         T.ascend_set_flag("MTE2_V", 6)
 
     @T.macro
@@ -1470,12 +1468,14 @@ def _make_kda_verify_kernel(
 
     @T.macro
     def _fold_task(src, row, first, second, flag0, flag1, corr, meta, push_d, keys, zero, fold_len):
-        # Two rounds of two windows; round two waits on round one's writeback
-        # flags and reuses the buffers it released.
-        _fold_load(src, row, first, second, flag0, flag1, 0)
+        _fold_load(src, row, first, flag0, 0)
+        _fold_load(src, row, second, flag1, FOLD_ROWS)
         _fold_run(src, row, first, flag0, 0, corr, meta, push_d, keys, zero, fold_len)
+        # Each later load follows the writeback that frees its buffer, so the
+        # MTE2 pipe fills it while the V pipe folds the other window.
+        _fold_load(src, row, first, flag0, 2 * FOLD_ROWS)
         _fold_run(src, row, second, flag1, FOLD_ROWS, corr, meta, push_d, keys, zero, fold_len)
-        _fold_load(src, row, first, second, flag0, flag1, 2 * FOLD_ROWS)
+        _fold_load(src, row, second, flag1, 3 * FOLD_ROWS)
         _fold_run(src, row, first, flag0, 2 * FOLD_ROWS, corr, meta, push_d, keys, zero, fold_len)
         _fold_run(src, row, second, flag1, 3 * FOLD_ROWS, corr, meta, push_d, keys, zero, fold_len)
 
@@ -1535,6 +1535,10 @@ def _make_kda_verify_kernel(
     # A 2D MTE copy needs 32-byte-aligned row strides, so only a 16-head
     # multiple copies beta as a block; other head counts read the scalars.
     BETA_BLOCK_COPY = num_heads % BETA_ALIGNMENT == 0
+    # The round-robin task order meets every request on every core, so the
+    # per-request beta reload would run once per request per layer; batches
+    # whose table fits keep every request's sigmoid in UB instead.
+    BETA_TABLE = use_replay and batch_size * window_size * num_heads * 6 <= BETA_TABLE_BYTES
     qkv_heads = 3 * num_heads if packed_qkv else num_heads
     k_head_off = num_heads if packed_qkv else 0
     v_head_off = 2 * num_heads if packed_qkv else 0
@@ -1706,6 +1710,9 @@ def _make_kda_verify_kernel(
             aqk_1 = T.alloc_shared((2 * pair_stride,), "float32")
             diag_1 = T.alloc_shared((2 * diag_stride,), "float32")
             beta_cur = T.alloc_shared((16,), "float32")
+            if BETA_TABLE:
+                beta_tokens_bf = T.alloc_shared((batch_size * window_size, num_heads), "bfloat16")
+                beta_tokens_sig = T.alloc_shared((batch_size * window_size, num_heads), "float32")
             decay_bf = T.alloc_shared((window_size, HEAD_DIM), "bfloat16")
             key_bf = T.alloc_shared((window_size, HEAD_DIM), "bfloat16")
             if use_replay:
@@ -1745,6 +1752,14 @@ def _make_kda_verify_kernel(
                 if rem_pairs == 0
                 else cube_id * base_pairs + T.if_then_else(cube_id < rem_pairs, cube_id, rem_pairs)
             )
+            # In task order a core's pairs all come from one request, so a
+            # skewed acceptance folds on a few cores while the rest idle. The
+            # replay kernel round-robins the pairs over the requests instead
+            # (every core then folds the same share of any acceptance pattern)
+            # where the beta table spares it a reload per request.
+            pair_step = actual_aic if BETA_TABLE else 1
+            if BETA_TABLE:
+                pair_start = cube_id
             with T.Cube():
                 # FIX completion releases each accumulator before the next GEMM.
                 T.ascend_set_flag("FIX_M", 0)
@@ -1776,7 +1791,7 @@ def _make_kda_verify_kernel(
                     # token means "both tiles landed".
                     T.ascend_cross_core_set_flag(2, "PIPE_MTE2", 6)
                 if my_pairs > 1:
-                    t1 = t0 + 2
+                    t1 = t0 + 2 * pair_step
                     pt0_1 = t1
                     _prefetch_state(
                         checkpoint_ptr,
@@ -1802,7 +1817,7 @@ def _make_kda_verify_kernel(
                         T.ascend_cross_core_set_flag(2, "PIPE_MTE2", 6)
                 for p in T.serial(my_pairs):
                     buffer_slot = p % 2
-                    t0 = 2 * (pair_start + p)
+                    t0 = 2 * (pair_start + pair_step * p)
                     tid0 = t0
                     tid1 = t0 + 1
                     s0 = state_indices_ptr[tid0 // num_heads]
@@ -1838,7 +1853,7 @@ def _make_kda_verify_kernel(
                         T.ascend_wait_flag("MTE1_MTE2", 0)
                     # The tile this GEMM just released is refilled for pair p+2.
                     if p + 2 < my_pairs:
-                        ntid0 = t0 + 4
+                        ntid0 = t0 + 4 * pair_step
                         if buffer_slot == 0:
                             _prefetch_state(
                                 checkpoint_ptr,
@@ -1874,7 +1889,7 @@ def _make_kda_verify_kernel(
                         T.ascend_set_flag("M_FIX", 1)
                         T.ascend_wait_flag("MTE1_MTE2", 1)
                     if p + 2 < my_pairs:
-                        ntid1 = t0 + 5
+                        ntid1 = t0 + 4 * pair_step + 1
                         if even_tasks or ntid1 < total_tasks:
                             if buffer_slot == 0:
                                 _prefetch_state(
@@ -1998,7 +2013,8 @@ def _make_kda_verify_kernel(
                                     )
                         T.ascend_set_flag("MTE2_V", 4)
                         s_meta[0] = b_init
-                        s_meta[2] = T.int32(1)
+                        if not BETA_TABLE:
+                            s_meta[2] = T.int32(1)
                 T.ascend_wait_flag("MTE2_V", 3)
                 _exp(a_exp_all_ub, a_all_ub)
                 T.ascend_set_flag("V_S", 0)
@@ -2012,6 +2028,13 @@ def _make_kda_verify_kernel(
                     T.ascend_set_flag("MTE2_S", 7)
                     T.ascend_wait_flag("MTE2_V", 7)
                     T.ascend_wait_flag("MTE2_S", 7)
+                    if BETA_TABLE:
+                        beta_tokens = query_start_ptr[batch_size]
+                        T.copy(raw_beta_ptr[0, 0:beta_tokens, 0:num_heads], beta_tokens_bf[0:beta_tokens, 0:num_heads])
+                        T.ascend_set_flag("MTE2_V", 8)
+                        T.ascend_wait_flag("MTE2_V", 8)
+                        _cast(beta_tokens_sig, beta_tokens_bf, batch_size * window_size * num_heads)
+                        _sigmoid(beta_tokens_sig, beta_tokens_sig)
                     # Prime every checkpoint stream flag so the first loads never wait.
                     T.ascend_set_flag("MTE3_MTE2", 0)
                     T.ascend_set_flag("MTE3_MTE2", 1)
@@ -2023,14 +2046,8 @@ def _make_kda_verify_kernel(
                 for step in T.serial(my_pairs + 1):
                     if step < my_pairs:
                         cur_slot = step % 2
-                        cur_tid = 2 * (pair_start + step) + vector_id
+                        cur_tid = 2 * (pair_start + pair_step * step) + vector_id
                         cur_in_bounds = True if even_tasks else cur_tid < total_tasks
-                        if use_replay:
-                            # One Cube token per pair: its GM read of this
-                            # checkpoint has landed, so the writeback below
-                            # cannot overwrite it. Consumed even for null or
-                            # tail tasks to keep the counts matched.
-                            T.ascend_cross_core_wait_flag(2, "PIPE_MTE3", 6)
                         if cur_in_bounds:
                             current_request = cur_tid // num_heads
                             current_head = cur_tid % num_heads
@@ -2098,7 +2115,7 @@ def _make_kda_verify_kernel(
                                             )
                                 T.ascend_set_flag("MTE3_V", 0)
                         if step + 1 < my_pairs:
-                            next_tid = 2 * (pair_start + step + 1) + vector_id
+                            next_tid = 2 * (pair_start + pair_step * (step + 1)) + vector_id
                             if even_tasks or next_tid < total_tasks:
                                 next_request = next_tid // num_heads
                                 next_head = next_tid % num_heads
@@ -2412,7 +2429,7 @@ def _make_kda_verify_kernel(
                     if step > 0:
                         prev_p = step - 1
                         prev_slot = prev_p % 2
-                        prev_tid = 2 * (pair_start + prev_p) + vector_id
+                        prev_tid = 2 * (pair_start + pair_step * prev_p) + vector_id
                         if prev_slot == 0:
                             T.ascend_cross_core_wait_flag(2, "PIPE_MTE2", 2)
                         else:
@@ -2471,7 +2488,7 @@ def _make_kda_verify_kernel(
                                                     T.access_ptr(push_meta_1, "rw"),
                                                 )
                                             )
-                                if s_meta[0] != previous_request:
+                                if not BETA_TABLE and s_meta[0] != previous_request:
                                     T.ascend_set_flag("V_MTE2", 4)
                                     T.ascend_wait_flag("V_MTE2", 4)
                                     if BETA_BLOCK_COPY and previous_length == window_size:
@@ -2500,7 +2517,10 @@ def _make_kda_verify_kernel(
                                     s_meta[0] = previous_request
                                 for t in T.serial(window_size):
                                     if t < previous_length:
-                                        beta_cur[t] = beta_b_sig[t, previous_head]
+                                        if BETA_TABLE:
+                                            beta_cur[t] = beta_tokens_sig[previous_start + t, previous_head]
+                                        else:
+                                            beta_cur[t] = beta_b_sig[t, previous_head]
                                     else:
                                         beta_cur[t] = T.float32(0.0)
                                 if prev_slot == 0:
@@ -2569,7 +2589,14 @@ def _make_kda_verify_kernel(
                                 T.ascend_set_flag("MTE3_V", 2)
                     if step < my_pairs:
                         cur_slot_g = step % 2
-                        cur_tid_g = 2 * (pair_start + step) + vector_id
+                        cur_tid_g = 2 * (pair_start + pair_step * step) + vector_id
+                        if use_replay:
+                            # One Cube token per pair: its GM read of this
+                            # checkpoint has landed, so the fold's writeback
+                            # cannot overwrite it. Taken here, after the step's
+                            # vector work, so the Cube's prefetch hides behind
+                            # it; consumed for null and tail tasks as well.
+                            T.ascend_cross_core_wait_flag(2, "PIPE_MTE3", 6)
                         if even_tasks or cur_tid_g < total_tasks:
                             if state_indices_ptr[cur_tid_g // num_heads] > null_block_id:
                                 if cur_slot_g == 0:
