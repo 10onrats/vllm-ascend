@@ -130,12 +130,6 @@ PATHS = ("immediate", "production", "tilelang")
 # The serving comparison: the stock verify plus the framework's commit
 # against the fused replay. The all-Triton path is opt-in.
 DEFAULT_PATHS = ("production", "tilelang")
-# The stock commit writes a boundary snapshot per row near a block edge, so
-# the serving estimate lays its steps out at serving's block size whatever
-# --block-size the step isolation asked for.
-SERVING_BLOCK_SIZE = 128
-
-
 def _profiler_options() -> dict:
     """Level0 (kernel durations only) where this torch_npu has it."""
     try:
@@ -182,16 +176,16 @@ def clear_positions(batch: int, block_size: int, spec_query_len: int) -> torch.T
     return low + (high - low) * (2 * torch.arange(batch) + 1) // (2 * batch)
 
 
-def near_rows(batch: int, spec_query_len: int) -> int:
+def near_rows(batch: int, spec_query_len: int, block_size: int) -> int:
     """Rows a crossing step has near a boundary in steady state."""
-    return min(batch, max(1, round(batch * 6 * spec_query_len / SERVING_BLOCK_SIZE)))
+    return min(batch, max(1, round(batch * 6 * spec_query_len / block_size)))
 
 
-def defer_probability(batch: int, spec_query_len: int) -> float:
+def defer_probability(batch: int, spec_query_len: int, block_size: int) -> float:
     """Steady-state share of steps with every row clear of a boundary: a
     row's offset in its block is uniform and the mask spans six windows
     around each boundary."""
-    return (1 - min(6 * spec_query_len, SERVING_BLOCK_SIZE) / SERVING_BLOCK_SIZE) ** batch
+    return (1 - min(6 * spec_query_len, block_size) / block_size) ** batch
 
 
 def boundary_eager_mask(positions: torch.Tensor, spec_query_len: int, block_size: int) -> torch.Tensor:
@@ -214,8 +208,7 @@ class AlignPlan:
     num_computed_tokens: torch.Tensor
     block_size: int
     eager: torch.Tensor
-    # A crossing step stages every row: the fused verify folds the pending
-    # records, then the stock commit writes every row's boundary snapshot.
+    # A crossing step keeps only its boundary rows eager; the rest defer.
     crossing: bool
 
 
@@ -304,8 +297,6 @@ class Case:
             # lens the verify wrapper injects below.
             align = self.align
             eager = None if align is None else align.eager
-            if align is not None and align.crossing:
-                eager = torch.ones_like(eager)
             replay.stage(
                 self.indices.shape[0],
                 None if align is None else align.request_indices,
@@ -357,10 +348,7 @@ class Case:
         if not (self.defer and self.label == "tilelang"):
             return
         replay = self.context.deferred_replay
-        if self.align is not None and self.align.crossing:
-            replay.stage(self.indices.shape[0], self.align.request_indices, self.indices, None)
-        else:
-            self.stage()
+        self.stage()
         self.commit()
         torch.npu.synchronize()
         self.snapshot_plan()
@@ -369,7 +357,7 @@ class Case:
         torch.npu.synchronize()
         staged = replay.lens[: self.indices.shape[0]]
         deferred = torch.ones_like(self.counts, dtype=torch.bool)
-        if self.align is not None and not self.align.crossing:
+        if self.align is not None:
             deferred = self.align.eager == 0
         expects_fold = bool(((self.counts > 0) & deferred).any().item())
         if expects_fold and not bool((staged > 0).any().item()):
@@ -435,7 +423,7 @@ def build_case(
             positions = clear_positions(batch, block_size, spec_query_len)
         elif variant == "cross":
             positions = clear_positions(batch, block_size, spec_query_len)
-            near = near_rows(batch, spec_query_len)
+            near = near_rows(batch, spec_query_len, block_size)
             positions[:near] = block_size - 1 - torch.arange(near)
         eager = boundary_eager_mask(positions, spec_query_len, block_size)
         align_plan = AlignPlan(
@@ -680,18 +668,19 @@ def _medians(records: list) -> tuple:
     )
 
 
-def serving_estimate(stats: dict, shape: tuple, pattern: str) -> tuple | None:
+def serving_estimate(stats: dict, shape: tuple, pattern: str, block_size: int) -> tuple | None:
     """(P(defer), serving, no-defer) step times under the boundary policy,
     or None when the run measured no fused path."""
     batch, _, _, _, _, spec_query_len = shape
-    defer, flush = stats.get("tilelang:clear"), stats.get("tilelang:cross")
-    stock_clear, stock_cross = stats.get("production:clear"), stats.get("production:cross")
+    defer, flush = stats.get("tilelang:clear"), stats.get("tilelang") or stats.get("tilelang:cross")
+    stock_clear = stats.get("production:clear")
+    stock_cross = stats.get("production") or stats.get("production:cross")
     if defer is None or flush is None or stock_clear is None or stock_cross is None:
         return None
-    clear = defer_probability(batch, spec_query_len)
-    # Records an earlier step deferred reach a crossing step only when that
-    # step accepted something.
-    pending = clear if any(count > 0 for count in acceptance_counts(pattern, batch, spec_query_len)) else 0.0
+    clear = defer_probability(batch, spec_query_len, block_size)
+    # A crossing step almost always inherits pending records: the clear rows
+    # of the steps before it deferred them.
+    pending = 1.0 if any(count > 0 for count in acceptance_counts(pattern, batch, spec_query_len)) else 0.0
     serving = clear * defer[2] + (1 - clear) * (pending * flush[2] + (1 - pending) * stock_cross[2])
     no_defer = clear * stock_clear[2] + (1 - clear) * stock_cross[2]
     return clear, serving, no_defer
@@ -716,6 +705,9 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
                 for variant in ("clear", "cross")
                 if not ("production" in wanted and variant == spread_variant)
             ]
+            if "production" not in wanted:
+                # The serving estimate compares the same layout on both paths.
+                variants.append(("production", "spread"))
     cases = tuple(
         build_case(
             shape,
@@ -797,6 +789,8 @@ def measure_case(args: argparse.Namespace, shape: tuple, pattern: str) -> dict:
     if spread_variant is not None:
         for label in wanted:
             result.setdefault(f"{label}:{spread_variant}", result[label])
+        if "production" in result:
+            result.setdefault(f"production:{spread_variant}", result["production"])
     # Context creation registers them; drop the references so a scan's
     # cases free their caches instead of leaking through the registry.
     recoverssm_module._commit_contexts.clear()
@@ -937,7 +931,7 @@ def measure_sweep(args: argparse.Namespace, shapes: tuple) -> None:
                 totals[name] = total
                 if name == "defer fused":
                     fused_split = (verify_us, commit_us)
-                    estimate = serving_estimate(stats, shape, "full")
+                    estimate = serving_estimate(stats, shape, "full", args.block_size)
         cells = [f"| {shape_label(shape):>15}"]
         cells += ["| n/a" if totals.get(name) is None else f"| {totals[name]:10.2f} µs" for name, _, _ in configs]
         base, fused = totals.get("production"), totals.get("defer fused")
@@ -1020,7 +1014,7 @@ def main() -> None:
                             stats[name] = stats[f"{name}:{args.step}"]
                 reduction = (stats[base][2] - stats[ours][2]) / stats[base][2] * 100
                 estimate = (
-                    serving_estimate(stats, shape, pattern)
+                    serving_estimate(stats, shape, pattern, args.block_size)
                     if args.cache_mode == "align" and not args.no_defer
                     else None
                 )
@@ -1040,10 +1034,10 @@ def main() -> None:
                         else None
                     )
                     if positions is None:
-                        eager_rows = near_rows(shape[0], shape[5])
+                        eager_rows = near_rows(shape[0], shape[5], args.block_size)
                     else:
                         mask = boundary_eager_mask(positions, shape[5], args.block_size)
-                        eager_rows = shape[0] if bool(mask.any()) else 0
+                        eager_rows = int(mask.sum())
                     eager = f" (eager rows {eager_rows}/{shape[0]})"
                     if estimate is not None:
                         eager += (

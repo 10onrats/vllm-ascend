@@ -112,13 +112,9 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
         if not replay.ready:
             return
         eager = self._eager_boundary_mask(m, metadata, num_decode_draft_tokens_cpu)
-        if eager is not None and bool(eager.any()):
-            # A boundary-crossing row sends the whole step down the stock path.
-            # Records an earlier step deferred still need the fused fold, which
-            # the stock commit then follows with every row's full commit.
-            if not replay.pending_possible:
-                return
-            eager = torch.ones_like(eager)
+        if eager is not None and bool(eager.any()) and not replay.pending_possible:
+            # Nothing is pending, so a crossing row gains nothing from a fold.
+            return
         replay.stage(
             metadata.num_spec_decodes,
             commit.request_indices,

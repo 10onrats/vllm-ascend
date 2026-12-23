@@ -175,9 +175,12 @@ def _verify(layer, q, k, v, raw_g, raw_beta, state_indices, query_start_loc):
 
 def _stage(plan, num_rows, request_indices, state_indices, deferred):
     """Stage a step: ``None`` defers every row's commit to the next verify,
-    an all-ones mask keeps every row on the immediate commit path (the
-    verify still folds the previous step's pending lens)."""
-    eager = None if deferred else torch.ones(num_rows, dtype=torch.int32, device="npu")
+    an all-ones mask keeps every row on the immediate commit path, and a
+    per-row mask splits the two (the verify still folds the pending lens)."""
+    if isinstance(deferred, torch.Tensor):
+        eager = deferred
+    else:
+        eager = None if deferred else torch.ones(num_rows, dtype=torch.int32, device="npu")
     plan.stage(num_rows, request_indices, state_indices, eager)
 
 
@@ -259,6 +262,21 @@ def test_deferred_steps_match_stock_pipeline(modes):
         # must reproduce the stock pipeline bit-for-bit on the bf16 output
         # and within 1e-5 on the fp32 checkpoint (the live-engine check
         # measured zero logprob drift).
+        torch.testing.assert_close(out.float(), out_ref.float(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(layer.kv_cache[1], layer_ref.kv_cache[1], rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skip_global_cleanup
+@torch.inference_mode()
+def test_per_row_eager_matches_stock_pipeline():
+    """A per-row mask commits the eager rows now and defers the rest; every
+    step's output matches the stock path and a closing all-eager step
+    flushes the deferred rows to the same checkpoint."""
+    mask = torch.tensor([1, 0], dtype=torch.int32, device="npu")
+    layer, layer_ref, outputs, outputs_ref = _run_steps(
+        modes=[mask, mask, False], accepted_per_step=_accepted([[2, 1]] * 3)
+    )
+    for out, out_ref in zip(outputs, outputs_ref):
         torch.testing.assert_close(out.float(), out_ref.float(), rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(layer.kv_cache[1], layer_ref.kv_cache[1], rtol=1e-5, atol=1e-5)
 

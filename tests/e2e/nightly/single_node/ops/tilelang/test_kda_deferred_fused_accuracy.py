@@ -246,12 +246,17 @@ def test_random_fused_deferred_accuracy(window, index, worker_workspace):
             eager = None
             if align:
                 crossing = step % 2 == 1
-                position = BLOCK_SIZE - window if crossing else CLEAR_POSITION
+                edge = torch.arange(batch, device=fused.align.eager.device) % 2 == 0
                 for case in (immediate, fused):
                     assert case.align is not None
-                    case.align.num_computed_tokens.fill_(position)
+                    case.align.num_computed_tokens.fill_(CLEAR_POSITION)
+                    if crossing:
+                        # The edge rows commit now; the interior rows defer.
+                        case.align.num_computed_tokens[:batch][edge] = BLOCK_SIZE - window
                 fused.align.crossing = crossing
-                fused.align.eager.fill_(int(fused.align.crossing))
+                fused.align.eager.fill_(0)
+                if crossing:
+                    fused.align.eager[:batch][edge] = 1
                 eager = fused.align.eager[:batch].clone()
             eager_used.append(eager)
             immediate.step(stage_sync=True)
