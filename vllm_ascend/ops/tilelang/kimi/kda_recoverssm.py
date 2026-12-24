@@ -1036,18 +1036,20 @@ def _make_correction_solve_source(window_size: int) -> str:
     o[t] = Y_q[t] + sum_{s<t} aqk[t][s] * vc[s] + diag[t] * vc[t]."""
     n_pairs = window_size * (window_size - 1) // 2
     pair_stride, diag_stride = _gram_strides(window_size)
+    beta_names = ", ".join(f"beta{t}" for t in range(window_size))
     lines = [
         "{",
         "  __ubuf__ float* akkp = (__ubuf__ float*)akk.data();",
         "  __ubuf__ float* aqkp = (__ubuf__ float*)aqk.data();",
         "  __ubuf__ float* dqp = (__ubuf__ float*)diag.data();",
-        "  __ubuf__ float* bp = (__ubuf__ float*)beta_cur.data();",
         f"  float akk_s[{n_pairs}], aqk_s[{n_pairs}], dq_s[{window_size}], b_s[{window_size}];",
+        f"  const float beta_v[{window_size}] = {{{beta_names}}};",
         "#pragma unroll",
         f"  for (int i = 0; i < {n_pairs}; ++i) {{ "
         f"akk_s[i] = -(akkp[i] + akkp[{pair_stride} + i]); aqk_s[i] = aqkp[i] + aqkp[{pair_stride} + i]; }}",
         "#pragma unroll",
-        f"  for (int t = 0; t < {window_size}; ++t) {{ dq_s[t] = dqp[t] + dqp[{diag_stride} + t]; b_s[t] = bp[t]; }}",
+        f"  for (int t = 0; t < {window_size}; ++t) {{ "
+        f"dq_s[t] = dqp[t] + dqp[{diag_stride} + t]; b_s[t] = beta_v[t]; }}",
         "  __ubuf__ float* vfp = (__ubuf__ float*)v_f.data();",
         "  __ubuf__ float* yp = (__ubuf__ float*)Y_ub.data();",
         "  __ubuf__ float* cp = (__ubuf__ float*)c_ub.data();",
@@ -1355,7 +1357,7 @@ def _source_function(name, code, parameters):
         .replace("pto::RegTensor<bfloat16_t>", "vector_bf16")
         .replace("pto::CreatePredicate<float>(one)", "pset_b32(PAT_VL1)")
     )
-    args = ", ".join("__ubuf__ " + dtype + "* " + name for name, dtype in parameters)
+    args = ", ".join("__ubuf__ " + p[1] + "* " + p[0] if len(p) == 2 else p[1] + " " + p[0] for p in parameters)
     return "__aicore__ inline void " + name + "(" + args + ") {\n" + native + "\n}\n"
 
 
@@ -1590,7 +1592,7 @@ def _make_kda_verify_kernel(
             ("akk", "float"),
             ("aqk", "float"),
             ("diag", "float"),
-            ("beta_cur", "float"),
+            *[(f"beta{t}", "float", True) for t in range(window_size)],
             ("v_f", "float"),
             ("Y_ub", "float"),
             ("c_ub", "float"),
@@ -1709,7 +1711,6 @@ def _make_kda_verify_kernel(
             akk_1 = T.alloc_shared((2 * pair_stride,), "float32")
             aqk_1 = T.alloc_shared((2 * pair_stride,), "float32")
             diag_1 = T.alloc_shared((2 * diag_stride,), "float32")
-            beta_cur = T.alloc_shared((16,), "float32")
             if BETA_TABLE:
                 beta_tokens_bf = T.alloc_shared((batch_size * window_size, num_heads), "bfloat16")
                 beta_tokens_sig = T.alloc_shared((batch_size * window_size, num_heads), "float32")
@@ -2035,6 +2036,8 @@ def _make_kda_verify_kernel(
                         T.ascend_wait_flag("MTE2_V", 8)
                         _cast(beta_tokens_sig, beta_tokens_bf, batch_size * window_size * num_heads)
                         _sigmoid(beta_tokens_sig, beta_tokens_sig)
+                        # Drain the VF: a sync only orders it when it follows the call directly.
+                        T.ascend_pipe_barrier("PIPE_ALL")
                     # Prime every checkpoint stream flag so the first loads never wait.
                     T.ascend_set_flag("MTE3_MTE2", 0)
                     T.ascend_set_flag("MTE3_MTE2", 1)
@@ -2519,14 +2522,19 @@ def _make_kda_verify_kernel(
                                     T.ascend_set_flag("V_S", 0)
                                     T.ascend_wait_flag("V_S", 0)
                                     s_meta[0] = previous_request
-                                for t in T.serial(window_size):
-                                    if t < previous_length:
-                                        if BETA_TABLE:
-                                            beta_cur[t] = beta_tokens_sig[previous_start + t, previous_head]
-                                        else:
-                                            beta_cur[t] = beta_b_sig[t, previous_head]
-                                    else:
-                                        beta_cur[t] = T.float32(0.0)
+                                # By value: the Scalar-written beta_cur buffer raced the solve's read of it.
+                                beta_args = [
+                                    T.if_then_else(
+                                        t < previous_length,
+                                        beta_tokens_sig[
+                                            T.min(previous_start + t, batch_size * window_size - 1), previous_head
+                                        ]
+                                        if BETA_TABLE
+                                        else beta_b_sig[t, previous_head],
+                                        T.float32(0.0),
+                                    )
+                                    for t in range(window_size)
+                                ]
                                 if prev_slot == 0:
                                     T.evaluate(
                                         T.call_extern(
@@ -2535,7 +2543,7 @@ def _make_kda_verify_kernel(
                                             T.access_ptr(akk_0, "rw"),
                                             T.access_ptr(aqk_0, "rw"),
                                             T.access_ptr(diag_0, "rw"),
-                                            T.access_ptr(beta_cur, "rw"),
+                                            *beta_args,
                                             T.access_ptr(v_f_0, "rw"),
                                             T.access_ptr(Y_ub, "rw"),
                                             T.access_ptr(c_ub, "rw"),
@@ -2551,7 +2559,7 @@ def _make_kda_verify_kernel(
                                             T.access_ptr(akk_1, "rw"),
                                             T.access_ptr(aqk_1, "rw"),
                                             T.access_ptr(diag_1, "rw"),
-                                            T.access_ptr(beta_cur, "rw"),
+                                            *beta_args,
                                             T.access_ptr(v_f_1, "rw"),
                                             T.access_ptr(Y_ub, "rw"),
                                             T.access_ptr(c_ub, "rw"),
