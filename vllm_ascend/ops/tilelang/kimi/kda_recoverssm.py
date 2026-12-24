@@ -2044,6 +2044,10 @@ def _make_kda_verify_kernel(
                 # Ids 2/3 belong to the Cube-to-Vector projection barrier; the
                 # Cube->Vector checkpoint tokens take 6.
                 for step in T.serial(my_pairs + 1):
+                    # The push reloads record buffers the previous step's
+                    # correction apply read on the V pipe.
+                    if step > 0:
+                        T.ascend_wait_flag("V_MTE2", 3)
                     if step < my_pairs:
                         cur_slot = step % 2
                         cur_tid = 2 * (pair_start + pair_step * step) + vector_id
@@ -2587,6 +2591,7 @@ def _make_kda_verify_kernel(
                                                 out_ptr[0, previous_start + t, previous_head, 0:HEAD_DIM],
                                             )
                                 T.ascend_set_flag("MTE3_V", 2)
+                    T.ascend_set_flag("V_MTE2", 3)
                     if step < my_pairs:
                         cur_slot_g = step % 2
                         cur_tid_g = 2 * (pair_start + pair_step * step) + vector_id
