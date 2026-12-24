@@ -197,7 +197,12 @@ def test_deferred_replay_stages_only_with_a_fused_verify():
     )
     builder.layer_names = []
     replay = SimpleNamespace(ready=False, stage=MagicMock())
-    context = SimpleNamespace(is_bound_to=lambda layers: True, deferred_replay=replay)
+    context = SimpleNamespace(
+        is_bound_to=lambda layers: True,
+        deferred_replay=replay,
+        spec_query_len=2,
+        checkpoints=(torch.zeros(1, 96, 1, 1),),
+    )
     builder.recoverssm_context = context
     m = SimpleNamespace(is_prefilling=torch.zeros(2, dtype=torch.bool))
     commit = SimpleNamespace(
@@ -229,7 +234,12 @@ def test_boundary_crossing_step_falls_back_unless_records_are_pending(monkeypatc
     )
     builder.layer_names = []
     replay = SimpleNamespace(ready=True, stage=MagicMock(), pending_possible=False)
-    builder.recoverssm_context = SimpleNamespace(is_bound_to=lambda layers: True, deferred_replay=replay)
+    builder.recoverssm_context = SimpleNamespace(
+        is_bound_to=lambda layers: True,
+        deferred_replay=replay,
+        spec_query_len=2,
+        checkpoints=(torch.zeros(1, 96, 1, 1),),
+    )
     m = SimpleNamespace(is_prefilling=torch.zeros(2, dtype=torch.bool))
     commit = SimpleNamespace(
         request_indices=torch.tensor([1, 0], dtype=torch.int32),
@@ -242,15 +252,57 @@ def test_boundary_crossing_step_falls_back_unless_records_are_pending(monkeypatc
     builder._stage_deferred_replay(m, metadata, None)
     replay.stage.assert_not_called()
 
-    # A pending count must still fold, so every row commits in this step.
+    # A pending count must still fold: the crossing row commits, the clear
+    # row keeps its deferral and folds what it deferred.
     replay.pending_possible = True
     builder._stage_deferred_replay(m, metadata, None)
-    assert replay.stage.call_args.args[3].tolist() == [1, 1]
+    assert replay.stage.call_args.args[3].tolist() == [1, 0]
 
     # Without a crossing row the boundary mask reaches the plan unchanged.
     monkeypatch.setattr(builder, "_eager_boundary_mask", lambda *_args: torch.zeros(2, dtype=torch.int32))
     builder._stage_deferred_replay(m, metadata, None)
     assert replay.stage.call_args.args[3].tolist() == [0, 0]
+
+
+def test_defer_gate_needs_tasks_and_a_short_window():
+    """Defer needs batch x heads >= 192 and a window of 2..4; a step below
+    the floor only stages to flush records an earlier step left pending."""
+    builder = AscendKimiKDARecoverSSMMetadataBuilder.__new__(AscendKimiKDARecoverSSMMetadataBuilder)
+    builder.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    builder.layer_names = []
+    replay = SimpleNamespace(ready=True, stage=MagicMock(), pending_possible=False)
+    builder.recoverssm_context = SimpleNamespace(
+        is_bound_to=lambda layers: True,
+        deferred_replay=replay,
+        spec_query_len=4,
+        checkpoints=(torch.zeros(1, 8, 1, 1),),
+    )
+    m = SimpleNamespace(is_prefilling=torch.zeros(2, dtype=torch.bool))
+    commit = SimpleNamespace(
+        request_indices=torch.tensor([1, 0], dtype=torch.int32),
+        state_indices=torch.tensor([[3], [4]], dtype=torch.int32),
+    )
+    metadata = SimpleNamespace(num_spec_decodes=2, recoverssm_commit=commit)
+
+    # 2 rows x 8 heads is below the floor: the stock path handles the step.
+    builder._stage_deferred_replay(m, metadata, None)
+    replay.stage.assert_not_called()
+
+    # Pending records still fold, with every row committing at once.
+    replay.pending_possible = True
+    builder._stage_deferred_replay(m, metadata, None)
+    assert replay.stage.call_args.args[3].tolist() == [1, 1]
+
+    # A window outside 2..4 never defers, even with enough rows.
+    replay.stage.reset_mock()
+    replay.pending_possible = False
+    builder.recoverssm_context.spec_query_len = 5
+    builder.recoverssm_context.checkpoints = (torch.zeros(1, 96, 1, 1),)
+    builder._stage_deferred_replay(m, metadata, None)
+    replay.stage.assert_not_called()
 
 
 def test_boundary_mask_keeps_the_step_after_a_deferred_one_clear():

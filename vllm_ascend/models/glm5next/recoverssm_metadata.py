@@ -28,6 +28,13 @@ from vllm_ascend.attention.gdn_attn_builder import (
 from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin, prepare_glm_pcp_config
 
 
+# Defer only where the fused verify beats the stock commit: enough state rows
+# and a speculative window of two to four tokens (one to three steps).
+DEFER_MIN_TASKS = 192
+DEFER_MIN_SPEC_QUERY_LEN = 2
+DEFER_MAX_SPEC_QUERY_LEN = 4
+
+
 @contextmanager
 def _disable_upstream_graph_staging(builder):
     # Only the parent build uses CUDA-specific staging. Restore the real
@@ -110,6 +117,23 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
             replay.clear_request_slots(state_slots)
         # Only the fused verify folds a staged plan.
         if not replay.ready:
+            return
+        window = context.spec_query_len
+        tasks = metadata.num_spec_decodes * context.checkpoints[0].shape[1]
+        if (
+            not (DEFER_MIN_SPEC_QUERY_LEN <= window <= DEFER_MAX_SPEC_QUERY_LEN)
+            or tasks < DEFER_MIN_TASKS
+        ):
+            if not replay.pending_possible or metadata.num_spec_decodes == 0:
+                return
+            # Fold what an earlier step deferred, then stay on the stock path.
+            flush = torch.ones(metadata.num_spec_decodes, dtype=torch.int32)
+            replay.stage(
+                metadata.num_spec_decodes,
+                commit.request_indices,
+                commit.state_indices[:, 0],
+                flush,
+            )
             return
         eager = self._eager_boundary_mask(m, metadata, num_decode_draft_tokens_cpu)
         if eager is not None and bool(eager.any()) and not replay.pending_possible:

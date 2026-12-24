@@ -64,6 +64,11 @@ from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_man
 
 import vllm_ascend.ops.triton.kda.recoverssm as recoverssm_module
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.models.glm5next.recoverssm_metadata import (
+    DEFER_MAX_SPEC_QUERY_LEN,
+    DEFER_MIN_SPEC_QUERY_LEN,
+    DEFER_MIN_TASKS,
+)
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.ops.tilelang.kimi import kda_recoverssm as tilelang_verify
 from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import VerifyCompileKey
@@ -671,18 +676,23 @@ def _medians(records: list) -> tuple:
 def serving_estimate(stats: dict, shape: tuple, pattern: str, block_size: int) -> tuple | None:
     """(P(defer), serving, no-defer) step times under the boundary policy,
     or None when the run measured no fused path."""
-    batch, _, _, _, _, spec_query_len = shape
+    batch, _, heads, _, _, spec_query_len = shape
     defer, flush = stats.get("tilelang:clear"), stats.get("tilelang") or stats.get("tilelang:cross")
     stock_clear = stats.get("production:clear")
     stock_cross = stats.get("production") or stats.get("production:cross")
     if defer is None or flush is None or stock_clear is None or stock_cross is None:
         return None
     clear = defer_probability(batch, spec_query_len, block_size)
+    no_defer = clear * stock_clear[2] + (1 - clear) * stock_cross[2]
+    if (
+        batch * heads < DEFER_MIN_TASKS
+        or not (DEFER_MIN_SPEC_QUERY_LEN <= spec_query_len <= DEFER_MAX_SPEC_QUERY_LEN)
+    ):
+        return 0.0, no_defer, no_defer
     # A crossing step almost always inherits pending records: the clear rows
     # of the steps before it deferred them.
     pending = 1.0 if any(count > 0 for count in acceptance_counts(pattern, batch, spec_query_len)) else 0.0
     serving = clear * defer[2] + (1 - clear) * (pending * flush[2] + (1 - pending) * stock_cross[2])
-    no_defer = clear * stock_clear[2] + (1 - clear) * stock_cross[2]
     return clear, serving, no_defer
 
 
