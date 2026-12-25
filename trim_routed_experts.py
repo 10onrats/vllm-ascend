@@ -29,9 +29,10 @@ from safetensors.torch import load_file, save_file
 
 EXPERT_COUNT_KEYS = ("num_experts", "n_routed_experts", "num_local_experts", "n_experts")
 TOPK_KEYS = ("num_experts_per_token", "num_experts_per_tok")
-ROUTED_MARKERS = (".mlp.experts.", ".mlp.gate.")
-SIZE_KEYS = ("hidden_size", "moe_intermediate_size", "intermediate_size")
-INDEX_NAME = "model.safetensors.index.json"
+EXPERT_MARKER = ".experts."
+GATE_MARKER = ".gate."
+SIZE_KEYS = ("hidden_size", "moe_intermediate_size", "intermediate_size", "routed_expert_hidden_size")
+INDEX_SUFFIX = ".safetensors.index.json"
 DTYPE_BYTES = {
     "F64": 8,
     "F32": 4,
@@ -85,8 +86,8 @@ def collect_known_sizes(node):
 
 
 def parse_hf_expert_id(name):
-    """Return the expert id of an HF-style ``mlp.experts.<id>.`` tensor name."""
-    marker = ".mlp.experts."
+    """Return the expert id of an HF-style ``...experts.<id>.`` tensor name."""
+    marker = EXPERT_MARKER
     start = name.find(marker)
     if start < 0:
         return None
@@ -117,20 +118,31 @@ def locate_expert_axis(shape, num_experts, known_sizes):
 
 def plan_tensor(name, shape, num_experts, keep, known_sizes):
     """Return ("keep"|"drop"|"slice", payload) for one tensor."""
-    if not any(marker in name for marker in ROUTED_MARKERS):
-        return "keep", None
-    expert_id = parse_hf_expert_id(name)
-    if expert_id is not None:
-        return ("keep" if expert_id < keep else "drop"), None
+    if EXPERT_MARKER in name:
+        expert_id = parse_hf_expert_id(name)
+        if expert_id is not None:
+            return ("keep" if expert_id < keep else "drop"), None
+        return plan_fused_tensor(name, shape, num_experts, keep, known_sizes, required=True)
+    if GATE_MARKER in name:
+        # shared_experts.gate_proj carries no expert axis and is left alone by
+        # the shape check; a real router gate always exposes num_experts.
+        return plan_fused_tensor(name, shape, num_experts, keep, known_sizes, required=False)
+    return "keep", None
+
+
+def plan_fused_tensor(name, shape, num_experts, keep, known_sizes, required):
+    """Slice a fused expert axis, or keep the tensor when it has none."""
     if prod(shape) == 1:
         # Per-tensor dequant scales carry no expert axis.
         return "keep", None
     located = locate_expert_axis(shape, num_experts, known_sizes)
     if located is None:
-        raise ValueError(
-            f"cannot find the routed-expert axis in {name} with shape {shape}; expected an axis of size "
-            f"{num_experts}, or experts*rows with rows in {sorted(known_sizes)}"
-        )
+        if required:
+            raise ValueError(
+                f"cannot find the routed-expert axis in {name} with shape {shape}; expected an axis of size "
+                f"{num_experts}, or experts*rows with rows in {sorted(known_sizes)}"
+            )
+        return "keep", None
     axis, rows = located
     return "slice", (axis, keep * rows)
 
@@ -201,11 +213,17 @@ def planned_bytes(header, plans):
 
 def copy_other_files(src, dst_dir):
     for path in sorted(src.rglob("*")):
-        if not path.is_file() or path.suffix == ".safetensors" or path.name == INDEX_NAME:
+        if not path.is_file() or path.suffix == ".safetensors" or path.name.endswith(INDEX_SUFFIX):
             continue
         target = dst_dir / path.relative_to(src)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, target)
+
+
+def find_index(src):
+    """Return the checkpoint's safetensors index, whatever prefix it uses."""
+    candidates = sorted(src.glob(f"*{INDEX_SUFFIX}"))
+    return candidates[0] if candidates else None
 
 
 def write_shard(src_file, dst_file, plans, metadata):
@@ -221,6 +239,8 @@ def write_shard(src_file, dst_file, plans, metadata):
             tensor = slice_tensor(tensor, *payload)
         output[name] = tensor
         kept[name] = tensor.numel() * tensor.element_size()
+    if not output:
+        return {}
     save_file(output, str(dst_file), metadata=metadata)
     return kept
 
@@ -238,8 +258,8 @@ def trim(src, dst, keep, dry_run):
     known_sizes = collect_known_sizes(config)
     notes = update_config(config, num_experts, keep)
 
-    index_path = src / INDEX_NAME
-    index = json.loads(index_path.read_text(encoding="utf-8")) if index_path.is_file() else None
+    index_path = find_index(src)
+    index = json.loads(index_path.read_text(encoding="utf-8")) if index_path is not None else None
     if index is None:
         by_file = {path.name: None for path in sorted(src.glob("*.safetensors"))}
     else:
@@ -273,7 +293,7 @@ def trim(src, dst, keep, dry_run):
         if index is not None:
             index["weight_map"] = weight_map
             index.setdefault("metadata", {})["total_size"] = new_bytes
-            with (dst / INDEX_NAME).open("w", encoding="utf-8") as handle:
+            with (dst / index_path.name).open("w", encoding="utf-8") as handle:
                 json.dump(index, handle, indent=2)
                 handle.write("\n")
 
