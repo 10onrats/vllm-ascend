@@ -27,7 +27,10 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 BETA_ALIGNMENT = 16  # BF16 MTE rows start on a 32-byte UB boundary.
 HEAD_DIM = 128
 PROBE_ROWS = 16  # A Cube projection tile holds both Q and K probes for up to eight tokens.
-SIMT_THREADS = 256
+SIMT_THREADS = 128
+# Only the fused replay runs its helpers with 256 threads; the stock kernel
+# keeps the upstream count.
+REPLAY_SIMT_THREADS = 256
 # The checkpoint streams GM->UB->GM in FOLD_ROWS-row windows. Four windows
 # cover a task, and two task slots (four buffers) rotate so a load only waits
 # for the writeback of the task two iterations back. A task folds its windows
@@ -1378,6 +1381,7 @@ def _make_kda_verify_kernel(
 
     probe_rows = PROBE_ROWS
     pair_stride, diag_stride = _gram_strides(window_size)
+    simt_threads = REPLAY_SIMT_THREADS if use_replay else SIMT_THREADS
     fold_short = [w for w in FOLD_SHORT_WINDOWS if w < window_size]
     fold_first = fold_short[0] if fold_short else None
     fold_second = fold_short[1] if len(fold_short) > 1 else None
@@ -1386,7 +1390,7 @@ def _make_kda_verify_kernel(
     def _cast(dst, src, count):
         dst_flat = T.reshape(dst, (count,))
         src_flat = T.reshape(src, (count,))
-        with T.SimtVF(threads=SIMT_THREADS):
+        with T.SimtVF(threads=simt_threads):
             for i in T.Parallel(count):
                 dst_flat[i] = T.Cast(dst.dtype, src_flat[i])
 
@@ -1396,13 +1400,13 @@ def _make_kda_verify_kernel(
         for dim in dst.shape:
             count *= dim
         flat = T.reshape(dst, (count,))
-        with T.SimtVF(threads=SIMT_THREADS):
+        with T.SimtVF(threads=simt_threads):
             for i in T.Parallel(count):
                 flat[i] = T.Cast(dst.dtype, value)
 
     @T.macro
     def _exp(dst, src):
-        with T.SimtVF(threads=SIMT_THREADS):
+        with T.SimtVF(threads=simt_threads):
             for i in T.Parallel(src.shape[0]):
                 dst[i] = T.exp(src[i])
 
@@ -1411,7 +1415,7 @@ def _make_kda_verify_kernel(
         count = src.shape[0] * src.shape[1]
         dst_flat = T.reshape(dst, (count,))
         src_flat = T.reshape(src, (count,))
-        with T.SimtVF(threads=SIMT_THREADS):
+        with T.SimtVF(threads=simt_threads):
             for i in T.Parallel(count):
                 dst_flat[i] = 1 / (1 + T.exp(-src_flat[i]))
 
@@ -2004,7 +2008,7 @@ def _make_kda_verify_kernel(
                             _fill(beta_b_bf, 0)
                             T.ascend_set_flag("V_MTE2", 5)
                             T.ascend_wait_flag("V_MTE2", 5)
-                            with T.SimtVF(threads=SIMT_THREADS):
+                            with T.SimtVF(threads=simt_threads):
                                 for i in T.Parallel(window_size * num_heads):
                                     t, h = i // num_heads, i % num_heads
                                     beta_b_bf[t, h] = T.if_then_else(
@@ -2507,7 +2511,7 @@ def _make_kda_verify_kernel(
                                         _fill(beta_b_bf, 0)
                                         T.ascend_set_flag("V_MTE2", 5)
                                         T.ascend_wait_flag("V_MTE2", 5)
-                                        with T.SimtVF(threads=SIMT_THREADS):
+                                        with T.SimtVF(threads=simt_threads):
                                             for i in T.Parallel(window_size * num_heads):
                                                 t, h = i // num_heads, i % num_heads
                                                 beta_b_bf[t, h] = T.if_then_else(
