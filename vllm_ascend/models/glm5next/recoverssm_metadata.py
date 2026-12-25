@@ -21,7 +21,12 @@ from vllm_ascend.attention.gdn_attn_builder import (
     _build_non_spec_chunked_prefill_metadata,
 )
 from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin, prepare_glm_pcp_config
-from vllm_ascend.ops.triton.kda.recoverssm import KDARecoverSSMCommitContext
+from vllm_ascend.ops.triton.kda.recoverssm import (
+    DEFER_MAX_SPEC_QUERY_LEN,
+    DEFER_MIN_SPEC_QUERY_LEN,
+    DEFER_MIN_TASKS,
+    KDARecoverSSMCommitContext,
+)
 from vllm_ascend.utils import get_mamba_cache_mode
 
 
@@ -73,7 +78,93 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
             )
         self._build_conv_metadata(m, metadata, num_decode_draft_tokens_cpu)
         metadata.pcp_context = getattr(common_attn_metadata, "pcp_context", None)
+        self._stage_deferred_replay(m, metadata, num_decode_draft_tokens_cpu)
         return metadata
+
+    def _stage_deferred_replay(self, m, metadata, num_decode_draft_tokens_cpu):
+        """Stage the plan the fused verify folds in place. A prefilling row
+        rebuilds its state, so its leftover deferral is dropped; a merely
+        starved request never prefills and keeps its pending count."""
+        commit = metadata.recoverssm_commit
+        if commit is None:
+            return
+        context = self._get_recoverssm_context()
+        replay = context.deferred_replay
+        if replay is None:
+            return
+        if m.is_prefilling is not None and bool(m.is_prefilling.any()):
+            # A rebuilt state keeps its checkpoint slot, so clear the accounting
+            # by slot: a newcomer must not inherit the departed owner's count.
+            if get_mamba_cache_mode(self.vllm_config.cache_config) == "align":
+                state_table = self.mamba_aligned_state_indices
+            else:
+                state_table = getattr(m, "block_table_tensor", None)
+            if state_table is None:
+                raise ValueError("KDA RecoverSSM deferral needs the block table to clear prefilling checkpoints")
+            prefill_rows = m.is_prefilling.nonzero(as_tuple=True)[0]
+            state_slots = state_table[prefill_rows.to(state_table.device), 0]
+            replay.clear_request_slots(state_slots)
+        # Only the fused verify folds a staged plan.
+        if not replay.ready:
+            return
+        window = context.spec_query_len
+        tasks = metadata.num_spec_decodes * context.checkpoints[0].shape[1]
+        if not (DEFER_MIN_SPEC_QUERY_LEN <= window <= DEFER_MAX_SPEC_QUERY_LEN) or tasks < DEFER_MIN_TASKS:
+            if not replay.pending_possible or metadata.num_spec_decodes == 0:
+                return
+            # Fold what an earlier step deferred, then stay on the stock path.
+            flush = torch.ones(metadata.num_spec_decodes, dtype=torch.int32)
+            replay.stage(
+                metadata.num_spec_decodes,
+                commit.request_indices,
+                commit.state_indices[:, 0],
+                flush,
+            )
+            return
+        eager = self._eager_boundary_mask(m, metadata, num_decode_draft_tokens_cpu)
+        if eager is not None and bool(eager.any()) and not replay.pending_possible:
+            # Nothing is pending, so a crossing row gains nothing from a fold.
+            return
+        replay.stage(
+            metadata.num_spec_decodes,
+            commit.request_indices,
+            commit.state_indices[:, 0],
+            eager,
+        )
+
+    def _eager_boundary_mask(self, m, metadata, num_decode_draft_tokens_cpu):
+        """Rows near a mamba block boundary keep the stock commit: the fused
+        replay folds in place and writes no boundary snapshot. Ported from
+        vLLM main's deferred RecoverSSM (`recoverssm/state.py`)."""
+        if not self.vllm_config.cache_config.enable_prefix_caching:
+            return None
+        num_spec = metadata.num_spec_decodes
+        if num_spec == 0:
+            return None
+        block = self.kv_cache_spec.block_size
+        margin = 2 * (self.num_spec + 1)
+        upper = getattr(m, "seq_lens_cpu_upper_bound", None)
+        query_lens = m.query_start_loc_cpu.diff()
+        if num_decode_draft_tokens_cpu is not None:
+            masks = num_decode_draft_tokens_cpu >= 0
+        else:
+            masks = torch.zeros_like(query_lens, dtype=torch.bool)
+        masks |= (~m.is_prefilling) & (query_lens > 0)
+        masks &= query_lens <= self.num_spec + 1
+        spec_rows = masks.nonzero(as_tuple=True)[0]
+        if upper is None or spec_rows.numel() != num_spec:
+            # Without a host upper bound, keep every row eager.
+            near = torch.ones(num_spec, dtype=torch.bool)
+        else:
+            end = upper[spec_rows].to(torch.int64)
+            low = end - query_lens[spec_rows].to(torch.int64) - margin
+            high = end + margin
+            near = (low < 0) | (low.clamp(min=0) // block != high // block)
+            # The step after a deferred one must stay clear too: it would
+            # otherwise flush the deferred records through the fused verify,
+            # which costs more than the commit it saves.
+            near |= high // block != (high + self.num_spec + 1) // block
+        return near.to(torch.int32)
 
     def _normalize_graph_padding(self, m, num_actual_reqs, num_decode_draft_tokens_cpu):
         # Exclude graph-padded requests from sampler rows and accepted-state commit metadata.

@@ -69,7 +69,10 @@ def test_verify_reuses_warmup_key_across_batches(case, record_dtype):
         verify.VerifyCompileKey(True, stride, owner.heads * verify.HEAD_DIM, False, record_dtype)
         for stride in (1, owner.window)
     )
-    owner.kernel.register_warmup.assert_called_once_with(keys)
+    registered = owner.kernel.register_warmup.call_args.args[0]
+    # The stock keys stay batch-less; the fused keys are one set per batch.
+    assert tuple(key for key in registered if not key.replay) == keys
+    assert {key.batch for key in registered if key.replay} == set(range(1, owner.capacity + 1))
 
     # Split the same seven tokens into two and three requests.
     values["lower_bound"] = None
@@ -86,3 +89,49 @@ def test_dynamic_batch_outside_capacity_skips_executor(case, batch):
     values["state_indices"] = torch.ones(batch, dtype=torch.int32)
     values["query_start_loc"] = torch.arange(batch + 1, dtype=torch.int32)
     assert verify._launch_kda_recoverssm_verify(**values, owner=owner) is None
+
+
+def test_staged_replay_is_sliced_to_the_batch_and_never_falls_back(case, monkeypatch):
+    owner, values = case
+    # The context sizes its plan for the request capacity, not this step's batch.
+    replay = SimpleNamespace(
+        staged=True,
+        rows=torch.arange(8, dtype=torch.int32),
+        lens=torch.ones(8, dtype=torch.int32),
+    )
+    context = SimpleNamespace(deferred_replay=replay)
+    monkeypatch.setattr(verify.KDARecoverSSMCommitContext, "find_for_checkpoint", lambda _state: context)
+    launch = Mock(return_value=values["out"])
+    fallback = Mock(side_effect=AssertionError("A staged replay must not fall back"))
+    monkeypatch.setattr(verify, "_launch_kda_recoverssm_verify", launch)
+    monkeypatch.setattr(verify, "_fallback_verify", fallback)
+
+    assert verify.kda_recoverssm_verify(**values) is values["out"]
+    kwargs = launch.call_args.kwargs
+    assert kwargs["record_indices"].tolist() == [0, 1]
+    assert kwargs["replay_commit_lens"].tolist() == [1, 1]
+
+    # The pending rows were never folded by the commit; dropping them silently
+    # would corrupt the checkpoint, so an unusable fused verify is an error.
+    launch.return_value = None
+    with pytest.raises(RuntimeError, match="replay is staged"):
+        verify.kda_recoverssm_verify(**values)
+    fallback.assert_not_called()
+
+
+def test_deferred_replay_tracks_whether_a_slot_may_hold_pending():
+    context = SimpleNamespace(
+        commit_lens=torch.zeros(4, dtype=torch.int32),
+        checkpoints=[torch.zeros(3, 1, 128, 128)],
+        correction_caches=[],
+    )
+    replay = verify.KDADeferredReplay(context)
+    states = torch.tensor([0, 1], dtype=torch.int32)
+
+    replay.stage(2, None, states, torch.ones(2, dtype=torch.int32))
+    assert not replay.pending_possible
+    replay.stage(2, None, states, torch.tensor([1, 0], dtype=torch.int32))
+    assert replay.pending_possible
+    # Deferring every row keeps the flag on.
+    replay.stage(2, None, states, None)
+    assert replay.pending_possible
