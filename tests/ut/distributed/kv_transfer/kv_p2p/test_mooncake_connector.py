@@ -5374,5 +5374,166 @@ def test_head_reformat_preserves_token_head_order_at_scatter_boundary(monkeypatc
     assert captured[0]["cache_mode"] == "Norm"
 
 
+class TestNzMixedTransfer(unittest.TestCase):
+    """INT8/BF16 PA_NZ decode planes are rebuilt from prefill BF16 MLA pages."""
+
+    BLOCK_SIZE = 128
+    NOPE_DIM = 512
+    ROPE_DIM = 64
+    K_DESCALE = 0.37
+    LAYER = "model.layers.0.self_attn.attn"
+    LOCAL_BLOCKS = [1, 2, 4]
+    REMOTE_BLOCKS = [3, 4, 5]
+
+    def setUp(self):
+        torch.manual_seed(0)
+        self.engine = MagicMock()
+        self.engine.batch_transfer_sync_read.side_effect = self._memmove_read
+        self.vllm_config = MockVllmConfig()
+        self.vllm_config.cache_config.block_size = self.BLOCK_SIZE
+        self.vllm_config.compilation_config = types.SimpleNamespace(
+            static_forward_context={self.LAYER: types.SimpleNamespace(fak_descale_float=torch.tensor([self.K_DESCALE]))}
+        )
+        num_blocks = 6
+        self.d_nope = torch.zeros(num_blocks, 1, self.NOPE_DIM // 32, self.BLOCK_SIZE, 32, dtype=torch.int8)
+        self.d_rope = torch.zeros(num_blocks, 1, self.ROPE_DIM // 16, self.BLOCK_SIZE, 16, dtype=torch.bfloat16)
+        # Producer pages: token-major BF16 NoPE [B, T, 1, 512] and RoPE [B, T, 1, 64].
+        self.p_nope = torch.randn(num_blocks, self.BLOCK_SIZE, 1, self.NOPE_DIM).to(torch.bfloat16)
+        self.p_rope = torch.randn(num_blocks, self.BLOCK_SIZE, 1, self.ROPE_DIM).to(torch.bfloat16)
+        self.p_fused = torch.cat([self.p_nope, self.p_rope], dim=-1).contiguous()
+        worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+        worker._layer_specs = {self.LAYER: types.SimpleNamespace(mla_cache_layout="nz_mixed")}
+        worker.block_size = self.BLOCK_SIZE
+        worker.block_size_scale = [[1, 1]]
+        worker.vllm_config = self.vllm_config
+        self.worker = worker
+        self.req = {
+            "request_id": "req1",
+            "remote_request_id": "req1",
+            "local_block_ids": [self.LOCAL_BLOCKS],
+            "remote_block_ids": [self.REMOTE_BLOCKS],
+            "group_pulls": [GroupPull(group_id=0, remote_tp_offset=0, num_group_pulls=1, is_group_transfer_end=True)],
+            "remote_engine_id": "remote_engine",
+            "remote_host": "localhost",
+            "remote_handshake_port": 6666,
+            "remote_port_send_num": {6666: 1},
+            "all_task_done": True,
+            "remote_block_size": self.BLOCK_SIZE,
+        }
+
+    def _memmove_read(self, session_id, src_list, dst_list, length_list):
+        for local_addr, remote_addr, length in zip(src_list, dst_list, length_list):
+            ctypes.memmove(local_addr, remote_addr, length)
+        return 0
+
+    @staticmethod
+    def _fake_quantize(x, scale, offset, dtype, axis, div_mode):
+        assert dtype == torch.int8 and div_mode
+        return (x.float() / scale).to(torch.int8)
+
+    @staticmethod
+    def _fake_scatter(payload, cache, slot_index):
+        block_ids, pos_ids = slot_index
+        lanes = payload.contiguous().view(torch.int8).view(payload.shape[0], cache.shape[1], cache.shape[2], 32)
+        for token in range(payload.shape[0]):
+            cache[block_ids[token], :, :, pos_ids[token], :] = lanes[token]
+
+    def _build_thread(self, ctx):
+        plane_bytes = [self.d_nope[0].numel(), self.d_rope[0].numel() * 2]
+        thread = KVCacheRecvingThread(
+            tp_rank=0,
+            tp_size=1,
+            _prefill_pp_size=1,
+            engine=self.engine,
+            local_engine_id="local_engine",
+            local_handshake_port=5555,
+            side_channel_port=30000,
+            local_kv_caches_base_addrs=[[self.d_nope.data_ptr(), self.d_rope.data_ptr()]],
+            block_len_per_addr=[plane_bytes],
+            block_stride_per_addr=[plane_bytes],
+            ready_event=threading.Event(),
+            vllm_config=self.vllm_config,
+            kv_caches={self.LAYER: (self.d_nope, self.d_rope)},
+            prefill_pp_layer_partition=None,
+            block_size_scale=[[1, 1]],
+            nz_mixed_ctx=ctx,
+        )
+        thread.kv_group2layeridx = {0: ({"kv_cache_spec_type": "MLAAttentionSpec", "layer_names": [self.LAYER]}, [0])}
+        thread.group_compress_ratios = {0: 1}
+        thread.task_tracker = MagicMock()
+        thread.remote_te_port = {"remote_engine": {6666: 7777}}
+        return thread
+
+    def _configure_producer(self, thread, fused):
+        if fused:
+            addrs, strides = [[self.p_fused.data_ptr()]], [[self.p_fused[0].numel() * 2]]
+        else:
+            addrs = [[self.p_nope.data_ptr(), self.p_rope.data_ptr()]]
+            strides = [[self.p_nope[0].numel() * 2, self.p_rope[0].numel() * 2]]
+        thread.kv_caches_base_addr["remote_engine"] = {6666: addrs}
+        thread.remote_block_stride_per_addr["remote_engine"][6666] = strides
+
+    def _assert_planes_match_producer(self):
+        for local_block, remote_block in zip(self.LOCAL_BLOCKS, self.REMOTE_BLOCKS):
+            nope = (self.p_nope[remote_block].float() / self.K_DESCALE).to(torch.int8)
+            expected_nope = nope.view(self.BLOCK_SIZE, self.NOPE_DIM // 32, 32).permute(1, 0, 2)
+            self.assertTrue(torch.equal(self.d_nope[local_block, 0], expected_nope))
+            rope = (self.p_rope[remote_block].float() / self.K_DESCALE).to(torch.bfloat16)
+            expected_rope = rope.view(self.BLOCK_SIZE, self.ROPE_DIM // 16, 16).permute(1, 0, 2)
+            self.assertTrue(torch.equal(self.d_rope[local_block, 0], expected_rope))
+        # Blocks outside the request stay untouched.
+        self.assertEqual(int(self.d_nope[0].abs().sum()), 0)
+        self.assertEqual(int(self.d_rope[0].view(torch.int8).abs().sum()), 0)
+
+    def test_quantizes_producer_pages_into_pa_nz_planes(self):
+        module = sys.modules[KVCacheRecvingThread.__module__]
+        layer_name_to_idx = {self.LAYER: 0}
+        for fused, slot_bytes, expected_reads in (
+            (False, module.NZ_MIXED_STAGING_SLOT_BYTES, 2),
+            (True, module.NZ_MIXED_STAGING_SLOT_BYTES, 2),
+            # One page per read: [3, 4] splits into two reads and [5] adds one.
+            (False, 147456, 3),
+        ):
+            with (
+                self.subTest(fused=fused, slot_bytes=slot_bytes),
+                patch.object(module, "NZ_MIXED_STAGING_SLOTS", 2),
+                patch.object(module, "NZ_MIXED_STAGING_SLOT_BYTES", slot_bytes),
+                patch.object(module.torch_npu, "npu_quantize", self._fake_quantize, create=True),
+                patch("vllm_ascend.ops.triton.qfa_kv_scatter.scatter_kv_payload", self._fake_scatter),
+            ):
+                self.d_nope.zero_()
+                self.d_rope.zero_()
+                self.engine.batch_transfer_sync_read.reset_mock()
+                kv_caches = {self.LAYER: (self.d_nope, self.d_rope)}
+                ctx = self.worker._build_nz_mixed_recv_context(kv_caches, layer_name_to_idx)
+                thread = self._build_thread(ctx)
+                self._configure_producer(thread, fused)
+
+                thread._transfer_kv_cache_all_groups(self.req)
+
+                self.assertEqual(self.engine.batch_transfer_sync_read.call_count, expected_reads)
+                self._assert_planes_match_producer()
+                # The generic NZ reformat must not touch the converted planes.
+                self.assertEqual(len(thread.pending_reformat), 0)
+                self.assertEqual(ctx.free_slots.qsize(), 2)
+
+    def test_rejects_non_contiguous_producer_pages(self):
+        ctx = self.worker._build_nz_mixed_recv_context({self.LAYER: (self.d_nope, self.d_rope)}, {self.LAYER: 0})
+        thread = self._build_thread(ctx)
+        self._configure_producer(thread, fused=False)
+        thread.remote_block_stride_per_addr["remote_engine"][6666] = [[147456, 16384]]
+        with self.assertRaisesRegex(RuntimeError, "contiguous BF16 MLA pages"):
+            thread._transfer_kv_cache_all_groups(self.req)
+
+    def test_rejects_head_split_pulls(self):
+        ctx = self.worker._build_nz_mixed_recv_context({self.LAYER: (self.d_nope, self.d_rope)}, {self.LAYER: 0})
+        thread = self._build_thread(ctx)
+        self._configure_producer(thread, fused=False)
+        req = dict(self.req)
+        req["group_pulls"] = [GroupPull(group_id=0, remote_tp_offset=0, num_group_pulls=2, is_group_transfer_end=True)]
+        with self.assertRaisesRegex(RuntimeError, "single KV head pull"):
+            thread._transfer_kv_cache_all_groups(req)
+
+
 if __name__ == "__main__":
     unittest.main()

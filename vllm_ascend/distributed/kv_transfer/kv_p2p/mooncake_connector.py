@@ -73,6 +73,7 @@ from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
+    align_memory,
     collect_storage_merged_register_regions,
     get_transfer_timeout_value,
     inject_qos,
@@ -105,6 +106,29 @@ DONE_RECVING_MSG = b"done_recving_msg"
 # other peers already waiting in the global executor queue can make progress.
 MAX_REQUESTS_PER_PEER_HANDLER = 5
 KV_CACHE_BUFFER_ALIGNMENT = 2 * 1024 * 1024
+# Registered staging for MLA layers whose decode cache is ``nz_mixed``. Each
+# in-flight request holds one slot while a chunk of prefill BF16 pages is read
+# and converted, so a slot bounds one synchronous read.
+NZ_MIXED_STAGING_SLOTS = 8
+NZ_MIXED_STAGING_SLOT_BYTES = 8 * 1024 * 1024
+
+
+@dataclass
+class NzMixedRecvContext:
+    """Registered staging slots for MLA layers stored as INT8 NoPE + BF16 RoPE PA_NZ planes."""
+
+    layer_indices: frozenset[int]
+    # Bytes of one prefill BF16 page across all of its planes.
+    block_bytes: int
+    slot_bytes: int
+    staging: torch.Tensor
+    free_slots: queue.Queue[torch.Tensor]
+
+    def acquire_slot(self) -> torch.Tensor:
+        return self.free_slots.get()
+
+    def release_slot(self, slot: torch.Tensor) -> None:
+        self.free_slots.put(slot)
 
 
 class RemotePortInfo(TypedDict):
@@ -457,6 +481,7 @@ class KVCacheRecvingThread(threading.Thread):
         kv_group2layeridx: dict[int, tuple[dict[str, Any], list[int]]] | None = None,
         block_size_scale: list[list[int]] | None = None,
         use_request_level_recv_errors: bool = False,
+        nz_mixed_ctx: NzMixedRecvContext | None = None,
     ):
         super().__init__(daemon=True, name="KVCacheRecvingThread")
         self.tp_rank = tp_rank
@@ -545,6 +570,7 @@ class KVCacheRecvingThread(threading.Thread):
         self.enable_sfa_dcp_replicated_indexer = enable_sfa_dcp_replicated_indexer(self.vllm_config)
         self.is_hma_required = is_hma_required
         self.use_request_level_recv_errors = use_request_level_recv_errors
+        self.nz_mixed_ctx = nz_mixed_ctx
         self.block_size = self.vllm_config.cache_config.block_size
         try:
             hf_text_config = self.model_config.hf_text_config
@@ -888,6 +914,8 @@ class KVCacheRecvingThread(threading.Thread):
             self.kv_group2layeridx,
             self.block_size_scale,
         )
+        nz_mixed_layer_set = self.nz_mixed_ctx.layer_indices if self.nz_mixed_ctx is not None else frozenset()
+        nz_mixed_receiver: NzMixedPageReceiver | None = None
 
         def get_remote_layer_idx(
             local_layer_idx: int,
@@ -911,8 +939,9 @@ class KVCacheRecvingThread(threading.Thread):
             kv_cache_group_id = group_spec.get("kv_cache_group_id", group_idx)
             raw_layer_indices = layer_indices
             layer_indices = pp_layer_indices(layer_indices, group_pull.prefill_pp_rank, group_spec)
-
-            if not layer_indices:
+            nz_mixed_layer_indices = [layer_idx for layer_idx in layer_indices if layer_idx in nz_mixed_layer_set]
+            layer_indices = [layer_idx for layer_idx in layer_indices if layer_idx not in nz_mixed_layer_set]
+            if not layer_indices and not nz_mixed_layer_indices:
                 continue
             tp_num_need_pulls = group_pull.num_group_pulls
             inner_offset = group_pull.remote_tp_offset
@@ -940,12 +969,13 @@ class KVCacheRecvingThread(threading.Thread):
                     else:
                         grouped_remote_block_ids = [[block_id] for block_id in kernel_remote_block_ids]
                         grouped_local_block_ids = [[block_id] for block_id in kernel_local_block_ids]
-                    attention_group_reformat_block_ids.append(
-                        (
-                            (group_idx, grouped_local_block_ids, tp_num_need_pulls, layer_indices),
-                            is_group_transfer_end,
+                    if layer_indices:
+                        attention_group_reformat_block_ids.append(
+                            (
+                                (group_idx, grouped_local_block_ids, tp_num_need_pulls, layer_indices),
+                                is_group_transfer_end,
+                            )
                         )
-                    )
             else:
                 # Ascend Hybrid Mamba supports "align" (prefix caching) and
                 # "none" (no prefix caching), but not "all".
@@ -1013,6 +1043,33 @@ class KVCacheRecvingThread(threading.Thread):
                             )
                 continue
 
+            if nz_mixed_layer_indices:
+                if tp_num_need_pulls != 1:
+                    raise RuntimeError(
+                        "QuantFlashMLA INT8 MLA cache transfer requires a single KV head pull per "
+                        f"attention group, got tp_num_need_pulls={tp_num_need_pulls} for group {group_idx}."
+                    )
+                if nz_mixed_receiver is None:
+                    assert self.nz_mixed_ctx is not None
+                    nz_mixed_receiver = NzMixedPageReceiver(
+                        self,
+                        self.nz_mixed_ctx,
+                        session_id,
+                        remote_engine_id,
+                        remote_handshake_port,
+                        remote_kv_caches_base_addrs,
+                        remote_block_stride_per_addr,
+                        remote_request_id,
+                    )
+                layer_name_by_idx = dict(zip(raw_layer_indices, group_spec["layer_names"]))
+                for layer_idx in nz_mixed_layer_indices:
+                    nz_mixed_receiver.transfer_layer(
+                        layer_name_by_idx[layer_idx],
+                        get_remote_layer_idx(layer_idx, group_spec, raw_layer_indices),
+                        grouped_remote_block_ids,
+                        grouped_local_block_ids,
+                    )
+
             for layer_idx in layer_indices:
                 remote_layer_idx = get_remote_layer_idx(
                     layer_idx,
@@ -1070,21 +1127,16 @@ class KVCacheRecvingThread(threading.Thread):
             dst_list,
             length_list,
         )
-        ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
-        if ret < 0:
-            if self.vllm_config.parallel_config.enable_fault_tolerance:
-                invalidate_cached_metadata(
-                    self.kv_caches_base_addr[remote_engine_id],
-                    remote_handshake_port,
-                    remote_kv_caches_base_addrs,
-                    self.remote_metadata_lock,
-                )
-            logger.error(
-                "Mooncake transfer failed for request. remote_request_id=%s, ret=%d. ",
-                req_meta["remote_request_id"],
-                ret,
-            )
-            raise RuntimeError(f"Mooncake transfer failed, ret: {ret}")
+        self._sync_read(
+            session_id,
+            src_list,
+            dst_list,
+            length_list,
+            remote_engine_id,
+            remote_handshake_port,
+            remote_kv_caches_base_addrs,
+            remote_request_id,
+        )
 
         req_end_time = time.perf_counter()
         req_transfer_elapsed = (req_end_time - req_start_time) * 1000
@@ -1108,6 +1160,34 @@ class KVCacheRecvingThread(threading.Thread):
                 shard_idx,
                 ready_attention_group_reformat_block_ids,
             )
+
+    def _sync_read(
+        self,
+        session_id: str,
+        src_list: list[int],
+        dst_list: list[int],
+        length_list: list[int],
+        remote_engine_id: str,
+        remote_handshake_port: int,
+        remote_kv_caches_base_addrs: list[list[int]],
+        remote_request_id: str,
+    ) -> None:
+        ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
+        if ret >= 0:
+            return
+        if self.vllm_config.parallel_config.enable_fault_tolerance:
+            invalidate_cached_metadata(
+                self.kv_caches_base_addr[remote_engine_id],
+                remote_handshake_port,
+                remote_kv_caches_base_addrs,
+                self.remote_metadata_lock,
+            )
+        logger.error(
+            "Mooncake transfer failed for request. remote_request_id=%s, ret=%d. ",
+            remote_request_id,
+            ret,
+        )
+        raise RuntimeError(f"Mooncake transfer failed, ret: {ret}")
 
     def _stash_pending_reformat(
         self,
@@ -1604,6 +1684,163 @@ class KVCacheRecvingThread(threading.Thread):
         remote_path = make_zmq_path("tcp", remote_host, remote_handshake_port)
         with self.remote_sockets_lock:
             self.remote_sockets[remote_path].append(sock)
+
+
+class NzMixedPageReceiver:
+    """Read one request's prefill BF16 MLA pages and quantize them into PA_NZ planes.
+
+    The prefill worker stores a token-major BF16 NoPE/RoPE pair, while the
+    arch22 decode kernel reads an INT8 NoPE plane plus a BF16 RoPE plane in
+    PA_NZ order. The pages differ in size and layout, so each chunk is read
+    into one registered staging slot, quantized with the layer's k_descale and
+    scattered into the planes before the slot is released.
+    """
+
+    def __init__(
+        self,
+        thread: KVCacheRecvingThread,
+        ctx: NzMixedRecvContext,
+        session_id: str,
+        remote_engine_id: str,
+        remote_handshake_port: int,
+        remote_kv_caches_base_addrs: list[list[int]],
+        remote_block_stride_per_addr: list[list[int]],
+        remote_request_id: str,
+    ) -> None:
+        self.thread = thread
+        self.ctx = ctx
+        self.session_id = session_id
+        self.remote_engine_id = remote_engine_id
+        self.remote_handshake_port = remote_handshake_port
+        self.remote_kv_caches_base_addrs = remote_kv_caches_base_addrs
+        self.remote_block_stride_per_addr = remote_block_stride_per_addr
+        self.remote_request_id = remote_request_id
+
+    def transfer_layer(
+        self,
+        layer_name: str,
+        remote_layer_idx: int,
+        remote_runs: list[list[int]],
+        local_runs: list[list[int]],
+    ) -> None:
+        """Read every block run of one layer in slot-sized chunks."""
+        planes = self.thread._as_kv_cache_tuple(self.thread.kv_caches[layer_name])
+        tokens = planes[0].shape[3]
+        # The prefill pages carry the same per-token elements as the planes, in BF16.
+        plane_elems = [math.prod(plane.shape[2:]) // tokens for plane in planes]
+        plane_bytes = [elems * 2 for elems in plane_elems]
+        remote_addrs = self.remote_kv_caches_base_addrs[remote_layer_idx]
+        remote_strides = self.remote_block_stride_per_addr[remote_layer_idx]
+        if len(remote_addrs) == 1 and remote_strides == [sum(plane_bytes)]:
+            fused = True
+        elif len(remote_addrs) == 2 and remote_strides == plane_bytes:
+            fused = False
+        else:
+            raise RuntimeError(
+                "QuantFlashMLA INT8 decode requires contiguous BF16 MLA pages from the prefill worker, "
+                f"but layer {layer_name} advertises {len(remote_addrs)} cache addresses with block strides "
+                f"{remote_strides}; expected {plane_bytes} (NoPE, RoPE) or [{sum(plane_bytes)}] (fused)."
+            )
+        remote_runs, local_runs = list(remote_runs), list(local_runs)
+        max_blocks = max(1, self.ctx.slot_bytes // self.ctx.block_bytes)
+        run_idx = 0
+        while run_idx < len(local_runs):
+            remote_run, local_run = remote_runs[run_idx], local_runs[run_idx]
+            num_blocks = min(len(local_run), max_blocks)
+            slot = self.ctx.acquire_slot()
+            try:
+                self._transfer_chunk(
+                    layer_name,
+                    planes,
+                    fused,
+                    slot,
+                    tokens,
+                    plane_elems,
+                    remote_addrs,
+                    remote_strides,
+                    remote_run[:num_blocks],
+                    local_run[:num_blocks],
+                )
+            finally:
+                self.ctx.release_slot(slot)
+            if num_blocks < len(local_run):
+                remote_runs[run_idx] = remote_run[num_blocks:]
+                local_runs[run_idx] = local_run[num_blocks:]
+            else:
+                run_idx += 1
+
+    def _transfer_chunk(
+        self,
+        layer_name: str,
+        planes: list[torch.Tensor],
+        fused: bool,
+        slot: torch.Tensor,
+        tokens: int,
+        plane_elems: list[int],
+        remote_addrs: list[int],
+        remote_strides: list[int],
+        remote_run: list[int],
+        local_run: list[int],
+    ) -> None:
+        num_blocks = len(local_run)
+        src_list: list[int] = []
+        dst_list: list[int] = []
+        length_list: list[int] = []
+        staged: list[torch.Tensor] = []
+        offset = 0
+        for cache_idx, stride in enumerate(remote_strides):
+            length = num_blocks * stride
+            elems = sum(plane_elems) if fused else plane_elems[cache_idx]
+            staged.append(slot[offset : offset + length].view(torch.bfloat16).view(num_blocks, tokens, 1, elems))
+            src_list.append(slot.data_ptr() + offset)
+            dst_list.append(remote_addrs[cache_idx] + remote_run[0] * stride)
+            length_list.append(length)
+            offset += length
+        self.thread._sync_read(
+            self.session_id,
+            src_list,
+            dst_list,
+            length_list,
+            self.remote_engine_id,
+            self.remote_handshake_port,
+            self.remote_kv_caches_base_addrs,
+            self.remote_request_id,
+        )
+        self._quantize_chunk(layer_name, planes, staged, local_run, tokens)
+
+    @torch.no_grad()
+    def _quantize_chunk(
+        self,
+        layer_name: str,
+        planes: list[torch.Tensor],
+        staged: list[torch.Tensor],
+        local_run: list[int],
+        tokens: int,
+    ) -> None:
+        nope_dim = planes[0].shape[2] * planes[0].shape[4]
+        rope_dim = planes[1].shape[2] * planes[1].shape[4]
+        num_tokens = len(local_run) * tokens
+        if len(staged) == 1:
+            fused = staged[0].reshape(num_tokens, 1, nope_dim + rope_dim)
+            nope = fused[..., :nope_dim].contiguous()
+            rope = fused[..., nope_dim:]
+        else:
+            nope = staged[0].reshape(num_tokens, 1, nope_dim)
+            rope = staged[1].reshape(num_tokens, 1, rope_dim)
+        layer = self.thread.vllm_config.compilation_config.static_forward_context[layer_name]
+        # arch22 scales the whole 576-wide dot by k_descale, so the INT8 NoPE
+        # plane and the BF16 RoPE plane must share the FP32 checkpoint scale.
+        k_descale = layer.fak_descale_float.reshape(1)
+        latent_int8 = torch_npu.npu_quantize(nope, k_descale, None, torch.int8, axis=1, div_mode=True)
+        rope_on_grid = (rope.float() / k_descale).to(torch.bfloat16)
+        device = planes[0].device
+        block_ids = torch.tensor(local_run, dtype=torch.int64, device=device)
+        pos_ids = torch.arange(tokens, dtype=torch.int64, device=device)
+        slot_index = (block_ids.repeat_interleave(tokens), pos_ids.repeat(len(local_run)))
+        from vllm_ascend.ops.triton.qfa_kv_scatter import scatter_kv_payload
+
+        scatter_kv_payload(latent_int8, planes[0], slot_index)
+        scatter_kv_payload(rope_on_grid.view(torch.int8), planes[1].view(torch.int8), slot_index)
 
 
 class MooncakeConnectorMetadata(KVConnectorMetadata):
@@ -2734,6 +2971,8 @@ class MooncakeConnectorWorker:
                 self.block_size_scale[layer_idx].append(block_size_scale)
                 self.kv_caches_base_addr[layer_idx].append(single_kv_cache.data_ptr())
 
+        self.nz_mixed_ctx = self._build_nz_mixed_recv_context(kv_caches, layer_name_to_idx)
+
         if has_mamba_group or self.use_hybrid:
             # Native group descriptors can put a layer view at an offset from
             # the aligned backing buffer, including hybrid groups without Mamba.
@@ -2748,6 +2987,10 @@ class MooncakeConnectorWorker:
             # storage to avoid exceeding the HCCL per-process region limit.
             register_regions = collect_storage_merged_register_regions(kv_caches)
 
+        if self.nz_mixed_ctx is not None:
+            # Staging is a local RDMA target, so it must be registered with the caches.
+            register_regions.ptrs.append(self.nz_mixed_ctx.staging.data_ptr())
+            register_regions.lengths.append(self.nz_mixed_ctx.staging.nbytes)
         validate_register_region_count(register_regions)
         global_te.register_buffer(register_regions.ptrs, register_regions.lengths)
 
@@ -2815,6 +3058,7 @@ class MooncakeConnectorWorker:
                 self.kv_group2layeridx,
                 self.block_size_scale,
                 use_request_level_recv_errors=self._use_request_level_recv_errors,
+                nz_mixed_ctx=self.nz_mixed_ctx,
             )
             self.kv_recv_thread.start()
         start_wait_time = time.time()
@@ -2826,6 +3070,58 @@ class MooncakeConnectorWorker:
             if time.time() - start_wait_time > 5 * 60:
                 raise RuntimeError("Timeout waiting for KV Cache thread to be ready.")
             time.sleep(3)
+
+    def _build_nz_mixed_recv_context(
+        self,
+        kv_caches: dict[str, torch.Tensor],
+        layer_name_to_idx: dict[str, int],
+    ) -> NzMixedRecvContext | None:
+        """Allocate the registered staging for layers whose MLA cache layout is ``nz_mixed``."""
+        layer_indices = frozenset(
+            layer_idx
+            for layer_name, layer_idx in layer_name_to_idx.items()
+            if getattr(self._get_layer_spec(layer_name), "mla_cache_layout", None) == "nz_mixed"
+        )
+        if not layer_indices:
+            return None
+        nz_planes: dict[str, list[torch.Tensor]] = {}
+        block_bytes = 0
+        for layer_name, layer_idx in layer_name_to_idx.items():
+            if layer_idx not in layer_indices:
+                continue
+            planes = self._as_kv_cache_tuple(kv_caches[layer_name])
+            if (
+                len(planes) != 2
+                or planes[0].dtype != torch.int8
+                or planes[1].dtype != torch.bfloat16
+                or planes[0].shape[3] != self.block_size
+                or self.block_size_scale[layer_idx] != [1, 1]
+            ):
+                raise RuntimeError(
+                    f"Layer {layer_name} uses the nz_mixed MLA layout, but its registered cache is not an "
+                    "INT8 NoPE plane plus a BF16 RoPE plane with one page per block."
+                )
+            nz_planes[layer_name] = planes
+            layer = self.vllm_config.compilation_config.static_forward_context.get(layer_name)
+            if getattr(layer, "fak_descale_float", None) is None:
+                raise RuntimeError(f"Layer {layer_name} uses the nz_mixed MLA layout but has no fak_descale_float.")
+            # Prefill stores the same per-token elements in BF16: the NoPE plane doubled plus the RoPE plane.
+            block_bytes = sum(math.prod(plane.shape[2:]) for plane in planes) * 2
+        total_bytes = NZ_MIXED_STAGING_SLOTS * NZ_MIXED_STAGING_SLOT_BYTES
+        device = next(iter(nz_planes.values()))[0].device
+        raw_staging = torch.empty(total_bytes + KV_CACHE_BUFFER_ALIGNMENT, dtype=torch.uint8, device=device)
+        staging = align_memory(raw_staging, KV_CACHE_BUFFER_ALIGNMENT)[:total_bytes]
+        free_slots: queue.Queue[torch.Tensor] = queue.Queue()
+        for slot_idx in range(NZ_MIXED_STAGING_SLOTS):
+            slot_start = slot_idx * NZ_MIXED_STAGING_SLOT_BYTES
+            free_slots.put(staging[slot_start : slot_start + NZ_MIXED_STAGING_SLOT_BYTES])
+        return NzMixedRecvContext(
+            layer_indices=layer_indices,
+            block_bytes=block_bytes,
+            slot_bytes=NZ_MIXED_STAGING_SLOT_BYTES,
+            staging=staging,
+            free_slots=free_slots,
+        )
 
     def get_finished(self) -> tuple[set[str], set[str]]:
         results = self.get_transfer_results()
