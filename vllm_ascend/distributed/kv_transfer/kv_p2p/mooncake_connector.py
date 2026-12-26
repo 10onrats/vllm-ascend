@@ -3097,12 +3097,14 @@ class MooncakeConnectorWorker:
                 len(planes) != 2
                 or planes[0].dtype != torch.int8
                 or planes[1].dtype != torch.bfloat16
-                or planes[0].shape[3] != self.block_size
                 or self.block_size_scale[layer_idx] != [1, 1]
             ):
                 raise RuntimeError(
                     f"Layer {layer_name} uses the nz_mixed MLA layout, but its registered cache is not an "
-                    "INT8 NoPE plane plus a BF16 RoPE plane with one page per block."
+                    "INT8 NoPE plane plus a BF16 RoPE plane with one page per block: "
+                    f"dtypes={[plane.dtype for plane in planes]}, "
+                    f"shapes={[tuple(plane.shape) for plane in planes]}, "
+                    f"block_size={self.block_size}, block_size_scale={self.block_size_scale[layer_idx]}."
                 )
             nz_planes[layer_name] = planes
             layer = self.vllm_config.compilation_config.static_forward_context.get(layer_name)
