@@ -1731,15 +1731,18 @@ class NzMixedPageReceiver:
         plane_bytes = [elems * 2 for elems in plane_elems]
         remote_addrs = self.remote_kv_caches_base_addrs[remote_layer_idx]
         remote_strides = self.remote_block_stride_per_addr[remote_layer_idx]
-        if len(remote_addrs) == 1 and remote_strides == [sum(plane_bytes)]:
+        # ``remote_strides`` are per block, while ``plane_bytes`` is per token.
+        block_plane_bytes = [bytes_per_token * tokens for bytes_per_token in plane_bytes]
+        if len(remote_addrs) == 1 and remote_strides == [sum(block_plane_bytes)]:
             fused = True
-        elif len(remote_addrs) == 2 and remote_strides == plane_bytes:
+        elif len(remote_addrs) == 2 and remote_strides == block_plane_bytes:
             fused = False
         else:
             raise RuntimeError(
                 "QuantFlashMLA INT8 decode requires contiguous BF16 MLA pages from the prefill worker, "
                 f"but layer {layer_name} advertises {len(remote_addrs)} cache addresses with block strides "
-                f"{remote_strides}; expected {plane_bytes} (NoPE, RoPE) or [{sum(plane_bytes)}] (fused)."
+                f"{remote_strides}; expected {block_plane_bytes} (NoPE, RoPE) or "
+                f"[{sum(block_plane_bytes)}] (fused)."
             )
         remote_runs, local_runs = list(remote_runs), list(local_runs)
         max_blocks = max(1, self.ctx.slot_bytes // self.ctx.block_bytes)
