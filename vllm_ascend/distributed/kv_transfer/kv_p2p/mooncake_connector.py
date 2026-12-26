@@ -120,6 +120,9 @@ class NzMixedRecvContext:
     layer_indices: frozenset[int]
     # Bytes of one prefill BF16 page across all of its planes.
     block_bytes: int
+    # Kernel pages (PA_NZ pages) inside one scheduler block; >1 when a hybrid
+    # model sizes its scheduler block above the 128-token kernel page.
+    pages_per_block: int
     slot_bytes: int
     staging: torch.Tensor
     free_slots: queue.Queue[torch.Tensor]
@@ -1725,27 +1728,46 @@ class NzMixedPageReceiver:
     ) -> None:
         """Read every block run of one layer in slot-sized chunks."""
         planes = self.thread._as_kv_cache_tuple(self.thread.kv_caches[layer_name])
-        tokens = planes[0].shape[3]
+        pages = self.ctx.pages_per_block
+        # Block ids in the runs are kernel page ids, while the planes are
+        # indexed by scheduler block.
+        block_tokens = planes[0].shape[3]
+        if block_tokens % pages:
+            raise RuntimeError(
+                f"Layer {layer_name} stores {block_tokens} tokens per block, which is not a whole number of "
+                f"{pages} kernel pages."
+            )
+        tokens = block_tokens // pages
         # The prefill pages carry the same per-token elements as the planes, in BF16.
-        plane_elems = [math.prod(plane.shape[2:]) // tokens for plane in planes]
+        plane_elems = [math.prod(plane.shape[2:]) // block_tokens for plane in planes]
         plane_bytes = [elems * 2 for elems in plane_elems]
+        kernel_bytes = [bytes_per_token * tokens for bytes_per_token in plane_bytes]
         remote_addrs = self.remote_kv_caches_base_addrs[remote_layer_idx]
         remote_strides = self.remote_block_stride_per_addr[remote_layer_idx]
-        # ``remote_strides`` are per block, while ``plane_bytes`` is per token.
-        block_plane_bytes = [bytes_per_token * tokens for bytes_per_token in plane_bytes]
-        if len(remote_addrs) == 1 and remote_strides == [sum(block_plane_bytes)]:
+        # ``remote_strides`` are per prefill scheduler block, which may cover a
+        # different token count than the decode block.
+        if len(remote_addrs) == 1 and remote_strides[0] % sum(plane_bytes) == 0:
             fused = True
-        elif len(remote_addrs) == 2 and remote_strides == block_plane_bytes:
+            remote_block_tokens = remote_strides[0] // sum(plane_bytes)
+            plane_strides = [sum(kernel_bytes)]
+        elif len(remote_addrs) == 2 and all(s % b == 0 for s, b in zip(remote_strides, plane_bytes)):
             fused = False
+            remote_block_tokens = {s // b for s, b in zip(remote_strides, plane_bytes)}
+            if len(remote_block_tokens) != 1:
+                raise self._unsupported_producer_pages(layer_name, remote_addrs, remote_strides, plane_bytes)
+            remote_block_tokens = remote_block_tokens.pop()
+            plane_strides = list(kernel_bytes)
         else:
+            raise self._unsupported_producer_pages(layer_name, remote_addrs, remote_strides, plane_bytes)
+        if remote_block_tokens < tokens or remote_block_tokens % tokens:
             raise RuntimeError(
-                "QuantFlashMLA INT8 decode requires contiguous BF16 MLA pages from the prefill worker, "
-                f"but layer {layer_name} advertises {len(remote_addrs)} cache addresses with block strides "
-                f"{remote_strides}; expected {block_plane_bytes} (NoPE, RoPE) or "
-                f"[{sum(block_plane_bytes)}] (fused)."
+                f"QuantFlashMLA INT8 decode requires both P and D to use {tokens}-token kernel pages, "
+                f"but the prefill block of layer {layer_name} covers {remote_block_tokens} tokens."
             )
+        remote_pages = remote_block_tokens // tokens
+        remote_kernel_strides = [stride // remote_pages for stride in remote_strides]
         remote_runs, local_runs = list(remote_runs), list(local_runs)
-        max_blocks = max(1, self.ctx.slot_bytes // self.ctx.block_bytes)
+        max_blocks = max(1, self.ctx.slot_bytes // self.ctx.block_bytes) * pages
         run_idx = 0
         while run_idx < len(local_runs):
             remote_run, local_run = remote_runs[run_idx], local_runs[run_idx]
@@ -1759,8 +1781,9 @@ class NzMixedPageReceiver:
                     slot,
                     tokens,
                     plane_elems,
+                    plane_strides,
                     remote_addrs,
-                    remote_strides,
+                    remote_kernel_strides,
                     remote_run[:num_blocks],
                     local_run[:num_blocks],
                 )
@@ -1780,8 +1803,9 @@ class NzMixedPageReceiver:
         slot: torch.Tensor,
         tokens: int,
         plane_elems: list[int],
+        plane_strides: list[int],
         remote_addrs: list[int],
-        remote_strides: list[int],
+        remote_kernel_strides: list[int],
         remote_run: list[int],
         local_run: list[int],
     ) -> None:
@@ -1791,12 +1815,12 @@ class NzMixedPageReceiver:
         length_list: list[int] = []
         staged: list[torch.Tensor] = []
         offset = 0
-        for cache_idx, stride in enumerate(remote_strides):
+        for cache_idx, stride in enumerate(plane_strides):
             length = num_blocks * stride
             elems = sum(plane_elems) if fused else plane_elems[cache_idx]
             staged.append(slot[offset : offset + length].view(torch.bfloat16).view(num_blocks, tokens, 1, elems))
             src_list.append(slot.data_ptr() + offset)
-            dst_list.append(remote_addrs[cache_idx] + remote_run[0] * stride)
+            dst_list.append(remote_addrs[cache_idx] + remote_run[0] * remote_kernel_strides[cache_idx])
             length_list.append(length)
             offset += length
         self.thread._sync_read(
@@ -1810,6 +1834,20 @@ class NzMixedPageReceiver:
             self.remote_request_id,
         )
         self._quantize_chunk(layer_name, planes, staged, local_run, tokens)
+
+    @staticmethod
+    def _unsupported_producer_pages(
+        layer_name: str,
+        remote_addrs: list[int],
+        remote_strides: list[int],
+        plane_bytes: list[int],
+    ) -> RuntimeError:
+        return RuntimeError(
+            "QuantFlashMLA INT8 decode requires contiguous BF16 MLA pages from the prefill worker, "
+            f"but layer {layer_name} advertises {len(remote_addrs)} cache addresses with block strides "
+            f"{remote_strides}; expected one address of {sum(plane_bytes)} bytes per token (fused) or "
+            f"two addresses of {plane_bytes} bytes per token."
+        )
 
     @torch.no_grad()
     def _quantize_chunk(
@@ -1837,9 +1875,13 @@ class NzMixedPageReceiver:
         latent_int8 = torch_npu.npu_quantize(nope, k_descale, None, torch.int8, axis=1, div_mode=True)
         rope_on_grid = (rope.float() / k_descale).to(torch.bfloat16)
         device = planes[0].device
-        block_ids = torch.tensor(local_run, dtype=torch.int64, device=device)
+        kernel_ids = torch.tensor(local_run, dtype=torch.int64, device=device)
+        pages = self.ctx.pages_per_block
+        block_ids = torch.div(kernel_ids, pages, rounding_mode="floor")
+        token_offset = (kernel_ids % pages) * tokens
         pos_ids = torch.arange(tokens, dtype=torch.int64, device=device)
-        slot_index = (block_ids.repeat_interleave(tokens), pos_ids.repeat(len(local_run)))
+        pos_ids = token_offset.repeat_interleave(tokens) + pos_ids.repeat(len(local_run))
+        slot_index = (block_ids.repeat_interleave(tokens), pos_ids)
         from vllm_ascend.ops.triton.qfa_kv_scatter import scatter_kv_payload
 
         scatter_kv_payload(latent_int8, planes[0], slot_index)
@@ -3089,24 +3131,32 @@ class MooncakeConnectorWorker:
             return None
         nz_planes: dict[str, list[torch.Tensor]] = {}
         block_bytes = 0
+        pages_per_block = 0
         for layer_name, layer_idx in layer_name_to_idx.items():
             if layer_idx not in layer_indices:
                 continue
             planes = self._as_kv_cache_tuple(kv_caches[layer_name])
+            # A hybrid model can align the scheduler block to the recurrent
+            # state page, so one block then spans several kernel pages.
+            pages = planes[0].shape[0] // self.num_blocks if self.num_blocks else 0
             if (
                 len(planes) != 2
                 or planes[0].dtype != torch.int8
                 or planes[1].dtype != torch.bfloat16
-                or self.block_size_scale[layer_idx] != [1, 1]
+                or pages < 1
+                or planes[0].shape[0] != pages * self.num_blocks
+                or (pages_per_block and pages != pages_per_block)
             ):
                 raise RuntimeError(
                     f"Layer {layer_name} uses the nz_mixed MLA layout, but its registered cache is not an "
-                    "INT8 NoPE plane plus a BF16 RoPE plane with one page per block: "
+                    "INT8 NoPE plane plus a BF16 RoPE plane with whole pages per block: "
                     f"dtypes={[plane.dtype for plane in planes]}, "
                     f"shapes={[tuple(plane.shape) for plane in planes]}, "
-                    f"block_size={self.block_size}, block_size_scale={self.block_size_scale[layer_idx]}."
+                    f"block_size={self.block_size}, num_blocks={self.num_blocks}, "
+                    f"pages={pages}, block_size_scale={self.block_size_scale[layer_idx]}."
                 )
             nz_planes[layer_name] = planes
+            pages_per_block = pages
             layer = self.vllm_config.compilation_config.static_forward_context.get(layer_name)
             if getattr(layer, "fak_descale_float", None) is None:
                 raise RuntimeError(f"Layer {layer_name} uses the nz_mixed MLA layout but has no fak_descale_float.")
@@ -3123,6 +3173,7 @@ class MooncakeConnectorWorker:
         return NzMixedRecvContext(
             layer_indices=layer_indices,
             block_bytes=block_bytes,
+            pages_per_block=pages_per_block,
             slot_bytes=NZ_MIXED_STAGING_SLOT_BYTES,
             staging=staging,
             free_slots=free_slots,

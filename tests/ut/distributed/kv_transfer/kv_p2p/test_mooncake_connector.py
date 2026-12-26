@@ -5405,6 +5405,7 @@ class TestNzMixedTransfer(unittest.TestCase):
         worker._layer_specs = {self.LAYER: types.SimpleNamespace(mla_cache_layout="nz_mixed")}
         worker.block_size = self.BLOCK_SIZE
         worker.block_size_scale = [[1, 1]]
+        worker.num_blocks = num_blocks
         worker.vllm_config = self.vllm_config
         self.worker = worker
         self.req = {
@@ -5438,8 +5439,10 @@ class TestNzMixedTransfer(unittest.TestCase):
         for token in range(payload.shape[0]):
             cache[block_ids[token], :, :, pos_ids[token], :] = lanes[token]
 
-    def _build_thread(self, ctx):
-        plane_bytes = [self.d_nope[0].numel(), self.d_rope[0].numel() * 2]
+    def _build_thread(self, ctx, d_nope=None, d_rope=None):
+        d_nope = self.d_nope if d_nope is None else d_nope
+        d_rope = self.d_rope if d_rope is None else d_rope
+        plane_bytes = [d_nope[0].numel(), d_rope[0].numel() * 2]
         thread = KVCacheRecvingThread(
             tp_rank=0,
             tp_size=1,
@@ -5448,12 +5451,12 @@ class TestNzMixedTransfer(unittest.TestCase):
             local_engine_id="local_engine",
             local_handshake_port=5555,
             side_channel_port=30000,
-            local_kv_caches_base_addrs=[[self.d_nope.data_ptr(), self.d_rope.data_ptr()]],
+            local_kv_caches_base_addrs=[[d_nope.data_ptr(), d_rope.data_ptr()]],
             block_len_per_addr=[plane_bytes],
             block_stride_per_addr=[plane_bytes],
             ready_event=threading.Event(),
             vllm_config=self.vllm_config,
-            kv_caches={self.LAYER: (self.d_nope, self.d_rope)},
+            kv_caches={self.LAYER: (d_nope, d_rope)},
             prefill_pp_layer_partition=None,
             block_size_scale=[[1, 1]],
             nz_mixed_ctx=ctx,
@@ -5533,6 +5536,56 @@ class TestNzMixedTransfer(unittest.TestCase):
         req["group_pulls"] = [GroupPull(group_id=0, remote_tp_offset=0, num_group_pulls=2, is_group_transfer_end=True)]
         with self.assertRaisesRegex(RuntimeError, "single KV head pull"):
             thread._transfer_kv_cache_all_groups(req)
+
+    def test_maps_kernel_pages_inside_large_blocks(self):
+        """A hybrid model can put several kernel pages in one scheduler block."""
+        module = sys.modules[KVCacheRecvingThread.__module__]
+        pages, num_blocks = 2, 4
+        block_size = pages * self.BLOCK_SIZE
+        d_nope = torch.zeros(num_blocks * pages, 1, self.NOPE_DIM // 32, block_size, 32, dtype=torch.int8)
+        d_rope = torch.zeros(num_blocks * pages, 1, self.ROPE_DIM // 16, block_size, 16, dtype=torch.bfloat16)
+        p_nope = torch.randn(num_blocks * pages, self.BLOCK_SIZE, 1, self.NOPE_DIM).to(torch.bfloat16)
+        p_rope = torch.randn(num_blocks * pages, self.BLOCK_SIZE, 1, self.ROPE_DIM).to(torch.bfloat16)
+        worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+        worker._layer_specs = {self.LAYER: types.SimpleNamespace(mla_cache_layout="nz_mixed")}
+        worker.block_size = block_size
+        worker.block_size_scale = [[pages, pages]]
+        worker.num_blocks = num_blocks
+        worker.vllm_config = self.vllm_config
+        self.vllm_config.cache_config.block_size = block_size
+        ctx = worker._build_nz_mixed_recv_context({self.LAYER: (d_nope, d_rope)}, {self.LAYER: 0})
+        self.assertEqual(ctx.pages_per_block, pages)
+        # Kernel page 2 and 3 share scheduler block 1; kernel page 5 is the
+        # second page of scheduler block 2.
+        req = dict(self.req)
+        req["local_block_ids"] = [[2, 3, 5]]
+        req["remote_block_ids"] = [[3, 4, 6]]
+        with (
+            patch.object(module, "NZ_MIXED_STAGING_SLOTS", 2),
+            patch.object(module, "NZ_MIXED_STAGING_SLOT_BYTES", module.NZ_MIXED_STAGING_SLOT_BYTES),
+            patch.object(module.torch_npu, "npu_quantize", self._fake_quantize, create=True),
+            patch("vllm_ascend.ops.triton.qfa_kv_scatter.scatter_kv_payload", self._fake_scatter),
+        ):
+            thread = self._build_thread(ctx, d_nope, d_rope)
+            thread.block_size_scale = [[pages, pages]]
+            thread.kv_caches_base_addr["remote_engine"] = {6666: [[p_nope.data_ptr(), p_rope.data_ptr()]]}
+            thread.remote_block_stride_per_addr["remote_engine"] = {
+                6666: [[p_nope[0].numel() * 2, p_rope[0].numel() * 2]]
+            }
+
+            thread._transfer_kv_cache_all_groups(req)
+
+        def expected(tensor, page, lane):
+            quantized = (tensor[page].float() / self.K_DESCALE).to(tensor.dtype)
+            return quantized.view(self.BLOCK_SIZE, -1, lane).permute(1, 0, 2)
+
+        self.assertTrue(torch.equal(d_nope[1, 0, :, : self.BLOCK_SIZE, :], expected(p_nope, 3, 32)))
+        self.assertTrue(torch.equal(d_nope[1, 0, :, self.BLOCK_SIZE :, :], expected(p_nope, 4, 32)))
+        self.assertTrue(torch.equal(d_nope[2, 0, :, self.BLOCK_SIZE :, :], expected(p_nope, 6, 32)))
+        self.assertTrue(torch.equal(d_rope[1, 0, :, : self.BLOCK_SIZE, :], expected(p_rope, 3, 16)))
+        self.assertTrue(torch.equal(d_rope[2, 0, :, self.BLOCK_SIZE :, :], expected(p_rope, 6, 16)))
+        self.assertEqual(int(d_nope[2, 0, :, : self.BLOCK_SIZE, :].abs().sum()), 0)
+        self.assertEqual(int(d_nope[0].abs().sum()), 0)
 
 
 if __name__ == "__main__":
