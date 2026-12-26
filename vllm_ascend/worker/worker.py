@@ -237,6 +237,19 @@ def _warmup_token_budget(free_bytes: int, headroom: int, max_num_tokens: int) ->
     return max(1, int(max_num_tokens * scale))
 
 
+def _has_decode_only_int8_attention(model_runner) -> bool:
+    """Whether an MLA layer runs the arch22 INT8 cache, which cannot prefill."""
+    model = getattr(model_runner, "model", None)
+    if model is None:
+        return False
+    for module in model.modules():
+        # The flag lives on the attention impl, which is not always an nn.Module.
+        impl = getattr(module, "impl", None)
+        if getattr(module, "use_quant_flashmla_int8", False) or getattr(impl, "use_quant_flashmla_int8", False):
+            return True
+    return False
+
+
 class NPUWorker(GPUWorker):
     # A weights-only wake can leave bound KV views pointing at unmapped memory.
     _kv_cache_suspended = False
@@ -1213,7 +1226,16 @@ class NPUWorker(GPUWorker):
         # Reuse upstream dummy prefill/decode to trigger those compiles at startup.
         # Must run before capture_model(): warmup can grow the workspace.
         kernel_config = getattr(self.vllm_config, "kernel_config", None)
-        if getattr(kernel_config, "enable_jit_warmup", True):
+        # The arch22 INT8 cache is decode-only: its prefill KV arrives from the P
+        # node through the connector, and the dummy prefill inside the upstream
+        # warmup would have to write that cache locally. Skip the warmup there and
+        # let those kernels compile on first use.
+        decode_only_int8 = _has_decode_only_int8_attention(self.model_runner)
+        if decode_only_int8:
+            logger.info(
+                "Skipping the V2 kernel warmup: the arch22 INT8 decode-only cache cannot run its dummy prefill."
+            )
+        if getattr(kernel_config, "enable_jit_warmup", True) and not decode_only_int8:
             from vllm.triton_utils import HAS_TRITON
 
             # Guard with HAS_TRITON: on platforms without Triton (such as
