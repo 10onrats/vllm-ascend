@@ -1067,10 +1067,19 @@ class NPUModelRunner(GPUModelRunner):
         instead of the current batch. With adapters loaded only for the dummy
         runs, that second pass faults the device (ERR00100 on A2) inside the
         prompt-logprob chunking and aborts engine startup.
+
+        The arch22 INT8 cache is decode-only: the upstream warmup's dummy
+        prefill would have to write prefill KV that only the P node produces
+        through the connector, so that runner cannot take the generic warmup.
         """
         if getattr(self, "lora_config", None) is not None:
             return False
         if lmhead_tp_enable():
+            return False
+        model = getattr(self, "model", None)
+        if model is not None and any(
+            getattr(getattr(module, "impl", None), "use_quant_flashmla_int8", False) for module in model.modules()
+        ):
             return False
         return not self._finegrained_tp_requires_graph
 
