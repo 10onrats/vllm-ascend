@@ -213,7 +213,13 @@ def planned_bytes(header, plans):
 
 def copy_other_files(src, dst_dir):
     for path in sorted(src.rglob("*")):
-        if not path.is_file() or path.suffix == ".safetensors" or path.name.endswith(INDEX_SUFFIX):
+        if (
+            not path.is_file()
+            or path.suffix == ".safetensors"
+            or path.name.endswith(INDEX_SUFFIX)
+            or path.name == "config.json"
+        ):
+            # config.json carries the rewritten expert count and is written separately.
             continue
         target = dst_dir / path.relative_to(src)
         target.parent.mkdir(parents=True, exist_ok=True)
