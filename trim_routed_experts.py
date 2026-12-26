@@ -211,15 +211,17 @@ def planned_bytes(header, plans):
     return total
 
 
-def copy_other_files(src, dst_dir):
+def copy_other_files(src, dst_dir, shard_names):
+    """Copy every non-weight file, keeping auxiliary safetensors such as the QuaRot rotation map."""
     for path in sorted(src.rglob("*")):
         if (
             not path.is_file()
-            or path.suffix == ".safetensors"
+            or path.name in shard_names
             or path.name.endswith(INDEX_SUFFIX)
             or path.name == "config.json"
         ):
-            # config.json carries the rewritten expert count and is written separately.
+            # config.json carries the rewritten expert count and is written separately;
+            # shard_names holds only the checkpoint shards named in the index.
             continue
         target = dst_dir / path.relative_to(src)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -318,7 +320,7 @@ def write_output(src, dst, config, index, plans_by_file, headers):
     with (dst / "config.json").open("w", encoding="utf-8") as handle:
         json.dump(config, handle, indent=2, ensure_ascii=False)
         handle.write("\n")
-    copy_other_files(src, dst)
+    copy_other_files(src, dst, set(plans_by_file))
     weight_map = {}
     for file_name, plans in plans_by_file.items():
         metadata, _ = headers[file_name]
