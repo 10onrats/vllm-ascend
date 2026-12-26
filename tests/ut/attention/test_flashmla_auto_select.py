@@ -228,6 +228,7 @@ def test_quant_flashmla_int8_selection_requires_a_decode_d_node(monkeypatch):
     impl = _selector_impl(
         vllm_config=config,
         num_heads=8,
+        num_heads_padded=8,
         num_kv_heads=1,
         kv_lora_rank=512,
         qk_rope_head_dim=64,
@@ -238,6 +239,7 @@ def test_quant_flashmla_int8_selection_requires_a_decode_d_node(monkeypatch):
     )
     monkeypatch.setattr(mla_v1, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
     monkeypatch.setattr(mla_v1, "use_component_major_mla_pd_layout", lambda _: True)
+    monkeypatch.setattr(mla_v1, "supports_quant_flashmla_int8_transfer", lambda _: True)
     monkeypatch.setattr(mla_v1, "get_quant_flashmla_ops", lambda: (object(), object()))
 
     assert AscendMLAImpl._can_use_quant_flashmla(impl)
@@ -255,6 +257,45 @@ def test_quant_flashmla_int8_selection_requires_a_decode_d_node(monkeypatch):
     impl.enable_kv_nz = True
     impl.sliding_window = 2048
     assert not AscendMLAImpl._can_use_quant_flashmla(impl)
+
+
+@pytest.mark.parametrize(
+    "connector,expected",
+    [
+        ("MooncakeConnectorV1", True),
+        ("MooncakeConnectorV2", True),
+        ("MooncakePullConnector", True),
+        ("LMCacheConnector", False),
+    ],
+)
+def test_quant_flashmla_int8_accepts_only_converting_connectors(monkeypatch, connector, expected):
+    config = SimpleNamespace(
+        speculative_config=None,
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        kv_transfer_config=SimpleNamespace(
+            is_kv_consumer=True,
+            is_kv_producer=False,
+            kv_connector=connector,
+            kv_connector_extra_config={},
+        ),
+    )
+    impl = _selector_impl(
+        vllm_config=config,
+        num_heads=8,
+        num_heads_padded=8,
+        num_kv_heads=1,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        fa_quant_layer=True,
+        dtype=torch.int8,
+        enable_kv_nz=True,
+        use_pcp=False,
+    )
+    monkeypatch.setattr(mla_v1, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
+    monkeypatch.setattr(mla_v1, "get_quant_flashmla_ops", lambda: (object(), object()))
+
+    assert AscendMLAImpl._can_use_quant_flashmla(impl) is expected
 
 
 @pytest.mark.parametrize("dcp_size", [1, 8])

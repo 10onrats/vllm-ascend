@@ -124,6 +124,19 @@ def use_component_major_mla_pd_layout(vllm_config: VllmConfig, *, impl: Any = No
     )
 
 
+def supports_quant_flashmla_int8_transfer(vllm_config: VllmConfig) -> bool:
+    """Whether the PD connector can rebuild the arch22 INT8 planes during transfer."""
+    transfer = vllm_config.kv_transfer_config
+    if transfer is None or getattr(transfer, "kv_connector_module_path", None) is not None:
+        return False
+    # The V1 receiving thread reads BF16 MLA pages into registered staging and
+    # quantizes them, so it accepts both the split and the component-major
+    # producer layout instead of relying on a raw whole-page transfer.
+    if getattr(transfer, "kv_connector", None) == "MooncakeConnectorV1":
+        return True
+    return use_component_major_mla_pd_layout(vllm_config)
+
+
 def supports_strided_mla_cache(
     vllm_config: VllmConfig,
     attn_module: AttentionLayerBase | None,

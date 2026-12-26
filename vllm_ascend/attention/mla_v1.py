@@ -73,6 +73,7 @@ from vllm_ascend.attention.utils import (
     merge_prefill_chunks,
     notify_kv_cache_written,
     split_decodes_and_prefills,
+    supports_quant_flashmla_int8_transfer,
     supports_strided_mla_cache,
     use_component_major_mla_pd_layout,
     wait_for_kv_layer_from_connector,
@@ -1435,10 +1436,11 @@ class AscendMLAImpl(MLAAttentionImpl):
                             " On A3, int8 KV cache layers also need enable_kv_nz=true in the "
                             "additional config so the arch22 PA_NZ planes can be allocated."
                         )
-                    elif not use_component_major_mla_pd_layout(self.vllm_config):
+                    elif not supports_quant_flashmla_int8_transfer(self.vllm_config):
                         int8_detail = (
-                            " QuantFlashMLA INT8 needs a PD connector that transfers the raw MLA "
-                            "page (MooncakeConnectorV2 or MooncakePullConnector)."
+                            " QuantFlashMLA INT8 needs a PD connector that quantizes the MLA page "
+                            "during transfer (MooncakeConnectorV1, MooncakeConnectorV2 or "
+                            "MooncakePullConnector)."
                         )
             raise ValueError(
                 "Quantized MLA layers require QuantFlashMLA. Quantized FIA fallback is unsupported." + int8_detail
@@ -1487,6 +1489,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             get_current_hardware_profile().supports(HardwareCapability.MLA_FLASH)
             and not self.enable_kv_nz
             and self._supports_flashmla_shape(supported_q_heads)
+            and use_component_major_mla_pd_layout(self.vllm_config)
         )
 
     def _supports_flashmla_shape(self, supported_q_heads: frozenset[int], *, num_heads: int | None = None) -> bool:
@@ -1497,7 +1500,6 @@ class AscendMLAImpl(MLAAttentionImpl):
             and self.kv_lora_rank == FLASHMLA_V_DIM
             and self.qk_rope_head_dim == FLASHMLA_QK_DIM - FLASHMLA_V_DIM
             and not self.use_pcp
-            and use_component_major_mla_pd_layout(self.vllm_config)
         )
 
     @property
@@ -1537,6 +1539,10 @@ class AscendMLAImpl(MLAAttentionImpl):
             if not self.enable_kv_nz or not self._supports_flashmla_shape(
                 supported_heads, num_heads=self.num_heads_padded
             ):
+                return False
+            if not supports_quant_flashmla_int8_transfer(config):
+                # The D node stores its own PA_NZ planes, so the connector only
+                # has to rebuild them from the prefill page during transfer.
                 return False
             if self.sliding_window is not None:
                 # arch22 exposes mask modes 0 and 3 only; it has no BAND
